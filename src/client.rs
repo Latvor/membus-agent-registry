@@ -9,13 +9,58 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     os::windows::fs::OpenOptionsExt,
-    time::Duration,
+    time::{Duration, Instant},
 };
-trait Connection: Read + Write {}
-impl<T: Read + Write> Connection for T {}
+trait Connection: Read + Write {
+    fn timeout(&mut self, ms: u32) -> io::Result<()>;
+}
+impl Connection for TcpStream {
+    fn timeout(&mut self, ms: u32) -> io::Result<()> {
+        let d = Some(Duration::from_millis(ms as u64));
+        self.set_read_timeout(d)?;
+        self.set_write_timeout(d)
+    }
+}
+impl Connection for Pipe {
+    fn timeout(&mut self, ms: u32) -> io::Result<()> {
+        self.timeout(ms);
+        Ok(())
+    }
+}
+struct Bounded {
+    inner: Box<dyn Connection>,
+    until: Instant,
+}
+impl Bounded {
+    fn budget(&mut self) -> io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "client deadline"));
+        }
+        self.inner
+            .timeout(left.as_millis().max(1).min(u32::MAX as u128) as u32)
+    }
+}
+impl Read for Bounded {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.budget()?;
+        self.inner.read(b)
+    }
+}
+impl Write for Bounded {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.budget()?;
+        self.inner.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.budget()?;
+        self.inner.flush()
+    }
+}
 pub struct Client {
-    stream: Box<dyn Connection>,
+    stream: Bounded,
     request: u64,
+    timeout_ms: u32,
 }
 impl Client {
     pub fn connect(address: &str, timeout_ms: u32) -> io::Result<Self> {
@@ -34,11 +79,25 @@ impl Client {
             stream.set_write_timeout(Some(timeout))?;
             Box::new(stream)
         };
-        let mut client = Self { stream, request: 0 };
+        let mut client = Self {
+            stream: Bounded {
+                inner: stream,
+                until: Instant::now() + timeout,
+            },
+            request: 0,
+            timeout_ms: timeout_ms.max(1),
+        };
         client.exchange(1, &obj(vec![("protocol", st("membus.registry/1"))]))?;
         Ok(client)
     }
     pub fn exchange(&mut self, opcode: u8, request: &J) -> io::Result<J> {
+        let budget = request
+            .get("deadline_ms")
+            .n()
+            .unwrap_or(self.timeout_ms as u64)
+            .max(1)
+            .min(self.timeout_ms as u64);
+        self.stream.until = Instant::now() + Duration::from_millis(budget);
         self.request += 1;
         let encoded = frame(opcode, self.request, request.encode().as_bytes());
         if encoded.len() > MAX_FRAME + 4 {

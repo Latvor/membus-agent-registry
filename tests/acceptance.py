@@ -29,10 +29,9 @@ def wait(check,seconds=1):
 server=reg=None;hosts=[];peer=None
 try:
     server=Server(MB,OUT/'membus-state',OUT/'membus.txt','pipe',flags=('--heartbeat-ms','0'))
-    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
-    address=f'127.0.0.1:{port}'
+    address='\\\\.\\pipe\\LOCAL\\registry-test-'+str(uuid.uuid4())
     log=(OUT/'registry.txt').open('w')
-    reg=subprocess.Popen([str(EXE),'serve','tcp',address,'--membus-pipe',server.address,'registry-test'],stdout=log,stderr=log)
+    reg=subprocess.Popen([str(EXE),'serve','pipe',address,'--membus-pipe',server.address,'registry-test'],stdout=log,stderr=log)
     for _ in range(100):
         try:peer=Client(address,timeout=5);break
         except (OSError,ConnectionError):time.sleep(.05)
@@ -56,6 +55,8 @@ try:
     checks['unknown_pid']=refused(lambda:peer.register('bad',4294967295),21)
     checks['protected_pid']=refused(lambda:peer.register('bad',4),21)
     checks['not_registered']=refused(lambda:peer.get('bad'),20)
+    checks['oversize_id']=refused(lambda:peer.register('x'*385,h.pid),3)
+    cli=json.loads(subprocess.check_output([str(EXE),'get','a','--endpoint',address,'--deadline-ms','5000'],text=True));assert cli['record']['registrations'][0]['tags_bytes']==tags
     golden={'id':'λ','tags_bytes':tags}
     actual=subprocess.check_output([str(EXE),'golden',json.dumps(golden,ensure_ascii=False,sort_keys=True,separators=(',',':'))],text=True).strip()
     assert actual==frame(2,7,golden).hex()

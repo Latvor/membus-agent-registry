@@ -3,50 +3,9 @@ use membus_agent_registry::{
     json::{num, obj, parse, st, J},
     native, Registry,
 };
-use std::{
-    env,
-    io::{self, Read, Write},
-    net::TcpStream,
-    time::Duration,
-};
+use std::{env, io};
 mod pipe_io;
 mod transport;
-fn exchange<S: Read + Write>(s: &mut S, op: u8, id: u64, p: &J) -> io::Result<J> {
-    s.write_all(&frame(op, id, p.encode().as_bytes()))?;
-    let mut h = [0; 4];
-    s.read_exact(&mut h)?;
-    let n = u32::from_le_bytes(h) as usize;
-    if !(15..=membus_agent_registry::MAX_FRAME).contains(&n) {
-        return Err(io::Error::other("frame bound"));
-    }
-    let mut b = vec![0; n];
-    s.read_exact(&mut b)?;
-    if b[0..4] != [1, 0, 0, 0]
-        || b[4] != op | 128
-        || u64::from_le_bytes(b[5..13].try_into().unwrap()) != id
-    {
-        return Err(io::Error::other("association"));
-    }
-    let code = u16::from_le_bytes(b[13..15].try_into().unwrap());
-    let value = parse(std::str::from_utf8(&b[15..]).map_err(io::Error::other)?)
-        .map_err(io::Error::other)?;
-    if code != 0 {
-        return Err(io::Error::other(format!(
-            "registry_refusal:{code}:{}",
-            value.encode()
-        )));
-    }
-    Ok(value)
-}
-fn client<S: Read + Write>(mut stream: S, opcode: u8, request: &J) -> io::Result<J> {
-    exchange(
-        &mut stream,
-        1,
-        1,
-        &obj(vec![("protocol", st("membus.registry/1"))]),
-    )?;
-    exchange(&mut stream, opcode, 2, request)
-}
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -161,21 +120,8 @@ fn main() -> io::Result<()> {
         .n()
         .unwrap_or(250)
         .clamp(1, 30000) as u32;
-    let result = if endpoint.starts_with(r"\\.\pipe\") {
-        use std::os::windows::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(0x40000000)
-            .open(&endpoint)?;
-        client(pipe_io::Pipe::new(f, timeout), opcode, &request)?
-    } else {
-        let address = endpoint.parse().map_err(io::Error::other)?;
-        let stream = TcpStream::connect_timeout(&address, Duration::from_millis(timeout as u64))?;
-        stream.set_read_timeout(Some(Duration::from_millis(timeout as u64)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(timeout as u64)))?;
-        client(stream, opcode, &request)?
-    };
+    let mut peer = membus_agent_registry::client::Client::connect(&endpoint, timeout)?;
+    let result = peer.exchange(opcode, &request)?;
     println!("{}", result.encode());
     Ok(())
 }

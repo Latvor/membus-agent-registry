@@ -51,6 +51,9 @@ pub struct Pipe {
     idle_ms: u32,
 }
 impl Pipe {
+    pub fn timeout(&mut self, ms: u32) {
+        self.idle_ms = ms.max(1);
+    }
     pub fn new(file: File, idle_ms: u32) -> Self {
         Self { file, idle_ms }
     }

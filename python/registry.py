@@ -32,11 +32,12 @@ class Client:
     def exchange(self,op,value):
         self.rid+=1;encoded=frame(op,self.rid,value)
         if len(encoded)>MAX_FRAME+4:raise Refusal(4,'client frame bound')
-        deadline=int(time.time()*1000+self.timeout*1000)
+        budget=min(self.timeout*1000,max(1,value.get('deadline_ms',self.timeout*1000)))
+        deadline=int(time.time()*1000+budget)
         if self.pipe:
             at=0
             while at<len(encoded):at+=self.channel.io(encoded[at:],len(encoded)-at,deadline,True)
-        else:self.channel.sendall(encoded)
+        else:self.channel.settimeout(max(.001,budget/1000));self.channel.sendall(encoded)
         n,=struct.unpack('<I',self.read(4,deadline))
         if not 15<=n<=MAX_FRAME:raise ValueError('reply frame bound')
         b=self.read(n,deadline);major,minor,reply_op,rid,code=struct.unpack('<HHBQH',b[:15])
