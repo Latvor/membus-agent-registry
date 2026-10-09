@@ -25,6 +25,18 @@ extern "system" {
     fn OpenProcessToken(process: H, access: u32, token: *mut H) -> i32;
     fn GetTokenInformation(token: H, class: u32, buffer: H, len: u32, needed: *mut u32) -> i32;
     fn ConvertSidToStringSidW(sid: H, text: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut H,
+        size: *mut u32,
+    ) -> i32;
+}
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: H,
+    inherit: i32,
 }
 #[derive(Debug)]
 pub struct Process {
@@ -123,14 +135,46 @@ pub fn sid() -> io::Result<String> {
 pub struct Singleton(usize);
 impl Singleton {
     pub fn acquire() -> io::Result<Self> {
-        let name: Vec<u16> = format!("Global\\membus.agent.registry.{}", sid()?)
+        let user_sid = sid()?;
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)")
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let h = unsafe { CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr()) };
-        let existed = unsafe { GetLastError() } == 183;
-        if h.is_null() {
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
+        }
+        let mut security = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor,
+            inherit: 0,
+        };
+        let name: Vec<u16> = format!("Global\\membus.agent.registry.{}", user_sid)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let h = unsafe {
+            CreateMutexW(
+                (&mut security as *mut SecurityAttributes).cast(),
+                1,
+                name.as_ptr(),
+            )
+        };
+        let existed = unsafe { GetLastError() } == 183;
+        let create_error = io::Error::last_os_error();
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if h.is_null() {
+            return Err(create_error);
         }
         if existed {
             let wait = unsafe { WaitForSingleObject(h, 0) };

@@ -448,7 +448,14 @@ impl Registry {
                 error(14, "op_id_mismatch")
             };
         }
-        if s.dedup.len() >= 8192 {
+        if s.dedup.len() >= 8192
+            || s.dedup
+                .values()
+                .map(|v| v.fingerprint.len() + v.reply.encode().len())
+                .sum::<usize>()
+                + 2 * MAX_FRAME
+                > 32 * 1024 * 1024
+        {
             return error(18, "dedup_full");
         }
         let req_pid = number(&request, "pid");
