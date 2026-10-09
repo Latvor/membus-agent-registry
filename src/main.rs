@@ -50,21 +50,7 @@ fn main() -> io::Result<()> {
             ))
         }
     };
-    let mut request = obj(vec![
-        ("op", st(cmd)),
-        ("deadline_ms", num(250)),
-        (
-            "op_id",
-            st(format!(
-                "cli:{}:{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )),
-        ),
-    ]);
+    let mut request = obj(vec![("op", st(cmd)), ("deadline_ms", num(250))]);
     let mut endpoint = r"\\.\pipe\LOCAL\membus-agent-registry-v1".to_string();
     let mut i = 2;
     if cmd != "health" {
@@ -115,13 +101,29 @@ fn main() -> io::Result<()> {
     if cmd == "register_launcher" && request.get("registration_id").is_null() {
         request.put("registration_id", st("launcher"));
     }
+    if request.get("op_id").is_null() {
+        use std::hash::{Hash, Hasher};
+        if request.get("creation_filetime").is_null() && request.get("pid").n().is_some() {
+            if let Ok(p) = native::Process::open(request.get("pid").n().unwrap() as u32, None) {
+                request.put("creation_filetime", num(p.created));
+            }
+        }
+        let mut normalized = request.clone();
+        if let J::Obj(ref mut o) = normalized {
+            o.remove("deadline_ms");
+        }
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        normalized.encode().hash(&mut digest);
+        request.put("op_id", st(format!("auto:{:016x}", digest.finish())));
+    }
     let timeout = request
         .get("deadline_ms")
         .n()
         .unwrap_or(250)
         .clamp(1, 30000) as u32;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
     let mut peer = membus_agent_registry::client::Client::connect(&endpoint, timeout)?;
-    let result = peer.exchange(opcode, &request)?;
+    let result = peer.exchange_before(opcode, &request, until)?;
     println!("{}", result.encode());
     Ok(())
 }

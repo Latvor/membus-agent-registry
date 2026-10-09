@@ -51,13 +51,13 @@ try:
     checks['oversize']=refused(lambda:peer.register('bad',h.pid,'{"x":"'+'x'*65536+'"}'),4)
     checks['expired']=refused(lambda:peer.register('bad',h.pid,deadline_ms=0),5)
     checks['integer_type']=refused(lambda:peer.register('bad',h.pid,expected_revision='1'),3)
-    checks['wrong_creation']=refused(lambda:peer.register('bad',h.pid,creation_filetime=created-1),21)
-    checks['unknown_pid']=refused(lambda:peer.register('bad',4294967295),21)
-    checks['protected_pid']=refused(lambda:peer.register('bad',4),21)
-    checks['not_registered']=refused(lambda:peer.get('bad'),20)
+    checks['wrong_creation']=refused(lambda:peer.register('bad',h.pid,creation_filetime=created-1),1002)
+    checks['unknown_pid']=refused(lambda:peer.register('bad',4294967295),1002)
+    checks['protected_pid']=refused(lambda:peer.register('bad',4),1002)
+    checks['not_registered']=refused(lambda:peer.get('bad'),1001)
     checks['oversize_id']=refused(lambda:peer.register('x'*385,h.pid),3)
     cli=json.loads(subprocess.check_output([str(EXE),'get','a','--endpoint',address,'--deadline-ms','5000'],text=True));assert cli['record']['registrations'][0]['tags_bytes']==tags
-    golden={'id':'λ','tags_bytes':tags}
+    golden={'id':'λ\b\f','tags_bytes':tags}
     actual=subprocess.check_output([str(EXE),'golden',json.dumps(golden,ensure_ascii=False,sort_keys=True,separators=(',',':'))],text=True).strip()
     assert actual==frame(2,7,golden).hex()
     write('m1-acceptance.json',{'passed':True,'checks':checks,'golden_hex':actual,'tags_bytes':tags,'record':record,'identity':{'pid':h.pid,'created':created},'baseline':base})
@@ -76,7 +76,14 @@ try:
     assert new['generation']==2 and len(new['registrations'])==1
     assert new['registrations'][0]['tags_bytes']=='{"new":true}'
     # Wrong old creation time with current PID models the identity-reuse guard.
-    checks['reuse_guard']=refused(lambda:peer.register('reuse',h2.pid,creation_filetime=c2-1),21)
+    checks['reuse_guard']=refused(lambda:peer.register('reuse',h2.pid,creation_filetime=c2-1),1002)
+    # Model a persisted old generation whose numeric PID belongs to today's
+    # actual kernel process; no creation-time assertion is trusted from storage.
+    stale=json.loads(json.dumps(record));stale['id']='reused-head';stale['process']={'pid':h2.pid,'creation_filetime':c2-1};stale['registrations'][0]['process']=stale['process'];stale['registrations'][0]['tags_bytes']='{"old":true}'
+    server.client.put('registry-test','head/'+b'reused-head'.hex(),json.dumps(stale).encode(),ack=1,op_id='seed-old-generation')
+    assert peer.get('reused-head')['record']['process_state']=='down'
+    replacement=peer.register('reused-head',h2.pid,'{"replacement":true}',creation_filetime=c2,op_id='reuse-replacement')['record']
+    assert replacement['generation']==2 and all(r['tags_bytes']!='{"old":true}' for r in replacement['registrations'])
     launcher=host();hosts.append(launcher);lc=identity(launcher)
     pending=peer.call('register_launcher',id='joined',pid=launcher.pid,creation_filetime=lc,tags_bytes='{"launch":1}',registration_id='launcher')['record']
     assert pending['state']=='pending' and pending['event']['kind']=='launcher-pending'

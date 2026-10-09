@@ -7,6 +7,7 @@ use json::{arr, num, obj, parse, st, J};
 use native::Process;
 use std::{
     collections::HashMap,
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -46,6 +47,45 @@ fn ident(j: &J) -> (u32, u64) {
 fn error(code: u16, text: &str) -> (u16, J) {
     (code, obj(vec![("error", st(text))]))
 }
+fn kv_code(e: std::io::Error) -> u16 {
+    if let Some(n) = e
+        .to_string()
+        .strip_prefix("kv_refusal:")
+        .and_then(|x| x.parse::<u16>().ok())
+    {
+        n
+    } else if e.kind() == std::io::ErrorKind::TimedOut {
+        17
+    } else {
+        1003
+    }
+}
+fn physical(identity: (u32, u64)) -> &'static str {
+    match Process::open(identity.0, None) {
+        Ok(p) if p.created != identity.1 => "down",
+        Ok(p) => match p.ended() {
+            Ok(true) => "down",
+            Ok(false) => "up",
+            Err(_) => "unknown",
+        },
+        Err(e) if e.raw_os_error() == Some(87) => "down",
+        Err(_) => "unknown",
+    }
+}
+fn prune(s: &mut State) {
+    let records = &s.records;
+    s.watch.retain(|identity, w| {
+        w.ids.retain(|id| {
+            records.get(id).is_some_and(|(_, r)| {
+                r.get("registrations")
+                    .a()
+                    .iter()
+                    .any(|x| ident(x.get("process")) == *identity && x.get("state").s() == "up")
+            })
+        });
+        !w.ids.is_empty()
+    });
+}
 #[derive(Clone)]
 struct Saved {
     fingerprint: String,
@@ -63,6 +103,8 @@ struct State {
     dedup: HashMap<String, Saved>,
     logical_bytes: u64,
     closed_handles: u64,
+    wait_errors: u64,
+    retry_after: Instant,
 }
 pub struct Registry {
     kv_pipe: String,
@@ -87,6 +129,8 @@ impl Registry {
                 dedup: HashMap::new(),
                 logical_bytes: 0,
                 closed_handles: 0,
+                wait_errors: 0,
+                retry_after: Instant::now(),
             }),
         });
         let watch = r.clone();
@@ -100,13 +144,13 @@ impl Registry {
         if s.records.contains_key(id) {
             return Ok(());
         }
-        let mut kv = kv::Kv::connect(&self.kv_pipe, timeout).map_err(|_| 22u16)?;
+        let mut kv = kv::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
         if let Some((version, bytes)) = kv
             .get(&self.namespace, &format!("head/{}", key(id)), timeout)
-            .map_err(|_| 22u16)?
+            .map_err(kv_code)?
         {
-            let raw = std::str::from_utf8(&bytes).map_err(|_| 23u16)?;
-            let record = parse(raw).map_err(|_| 23u16)?;
+            let raw = std::str::from_utf8(&bytes).map_err(|_| 1004u16)?;
+            let record = parse(raw).map_err(|_| 1004u16)?;
             if s.records.len() >= 2000
                 || s.records
                     .values()
@@ -146,6 +190,7 @@ impl Registry {
                 ("revision", num(revision)),
             ]),
         );
+        put(&mut record, "last_op_id", st(opid));
         let bytes = record.encode();
         if bytes.len() > MAX_FRAME - 128
             || s.logical_bytes + 2 * bytes.len() as u64 > 128 * 1024 * 1024
@@ -170,13 +215,20 @@ impl Registry {
                 Ok(n.min(u32::MAX as u128) as u32)
             }
         };
-        let mut kv = kv::Kv::connect(&self.kv_pipe, remaining()?).map_err(|_| 22u16)?;
+        let mut kv = kv::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
         // Immutable revision envelope is prepared before the conditional head publication.
         // Readers resolve committed events through the head; an orphan envelope is pending.
-        let envelope = format!("revision/{}/{:020}", key(id), revision);
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut digest);
+        let envelope = format!(
+            "revision/{}/{:020}/{:016x}",
+            key(id),
+            revision,
+            digest.finish()
+        );
         let existing = kv
             .get(&self.namespace, &envelope, remaining()?)
-            .map_err(|_| 22u16)?;
+            .map_err(kv_code)?;
         if let Some((_, value)) = existing {
             if value != bytes.as_bytes() {
                 return Err(12);
@@ -192,32 +244,46 @@ impl Registry {
                 &format!("{opid}:envelope"),
                 remaining()?,
             )
-            .map_err(|e| {
-                if e.to_string().contains("12") {
-                    12u16
-                } else {
-                    22u16
-                }
-            })?;
+            .map_err(kv_code)?;
         }
         s.logical_bytes += bytes.len() as u64;
         let old = s.records.get(id).map(|(v, _)| *v).unwrap_or(0);
-        let version = kv
-            .cas(
-                &self.namespace,
-                &format!("head/{}", key(id)),
-                bytes.as_bytes(),
-                old,
-                &format!("{opid}:head"),
-                remaining()?,
-            )
-            .map_err(|e| {
-                if e.to_string().contains("12") {
-                    12u16
+        let publication = kv.cas(
+            &self.namespace,
+            &format!("head/{}", key(id)),
+            bytes.as_bytes(),
+            old,
+            &format!("{opid}:head"),
+            remaining()?,
+        );
+        let version = match publication {
+            Ok(v) => v,
+            Err(e) => {
+                let code = kv_code(e);
+                if let Ok(Some((v, data))) = kv.get(
+                    &self.namespace,
+                    &format!("head/{}", key(id)),
+                    remaining().unwrap_or(1),
+                ) {
+                    if data == bytes.as_bytes() {
+                        s.records.insert(id.to_string(), (v, record.clone()));
+                        return Ok(obj(vec![
+                            ("record", record),
+                            ("revision", num(revision)),
+                            ("achieved_ack", st("os")),
+                        ]));
+                    }
+                    if let Ok(raw) = std::str::from_utf8(&data) {
+                        if let Ok(current) = parse(raw) {
+                            s.records.insert(id.to_string(), (v, current));
+                        }
+                    }
                 } else {
-                    22u16
+                    s.records.remove(id);
                 }
-            })?;
+                return Err(code);
+            }
+        };
         s.records.insert(id.to_string(), (version, record.clone()));
         Ok(obj(vec![
             ("record", record),
@@ -242,7 +308,15 @@ impl Registry {
         }
     }
     fn poll(&self) {
-        let Ok(mut s) = self.state.lock() else { return };
+        let Ok(mut s) = self.state.try_lock() else {
+            return;
+        };
+        let errors = s
+            .watch
+            .values()
+            .filter(|w| w.process.ended().is_err())
+            .count() as u64;
+        s.wait_errors = s.wait_errors.saturating_add(errors);
         let ended: Vec<_> = s
             .watch
             .iter()
@@ -257,6 +331,9 @@ impl Registry {
             drop(watcher);
             s.closed_handles += 1;
             s.pending_down.insert(identity, ids);
+        }
+        if Instant::now() < s.retry_after {
+            return;
         }
         let pending: Vec<_> = s
             .pending_down
@@ -307,6 +384,7 @@ impl Registry {
                     .is_err()
                 {
                     all = false;
+                    s.retry_after = Instant::now() + Duration::from_secs(1);
                 }
             }
             if all {
@@ -367,9 +445,17 @@ impl Registry {
             Some(n) if n > 0 && n <= 30000 => n,
             _ => return error(5, "deadline"),
         };
-        let mut s = match self.state.lock() {
-            Ok(s) => s,
-            Err(_) => return error(22, "unavailable"),
+        let mut s = loop {
+            match self.state.try_lock() {
+                Ok(s) => break s,
+                Err(std::sync::TryLockError::Poisoned(_)) => return error(1003, "unavailable"),
+                Err(_) => {
+                    if started.elapsed().as_millis() >= budget as u128 {
+                        return error(5, "deadline");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
         };
         if started.elapsed().as_millis() >= budget as u128 {
             return error(5, "deadline");
@@ -384,6 +470,7 @@ impl Registry {
                     ("watcher_handles", num(s.watch.len())),
                     ("native_handle_count", num(native::handles())),
                     ("closed_watcher_handles", num(s.closed_handles)),
+                    ("native_wait_errors", num(s.wait_errors)),
                     ("records", num(s.records.len())),
                     ("logical_persisted_bytes", num(s.logical_bytes)),
                     ("epoch", num(self.epoch)),
@@ -401,7 +488,7 @@ impl Registry {
         }
         if op == "get" {
             let Some((_, record)) = s.records.get(id) else {
-                return error(20, "not_registered");
+                return error(1001, "not_registered");
             };
             if request
                 .get("expected_revision")
@@ -413,12 +500,7 @@ impl Registry {
             let mut answer = record.clone();
             let identity = ident(record.get("process"));
             if identity.0 != 0 && record.get("down_basis").s() != "kernel_wait_exact_identity" {
-                let state =
-                    match Process::open(identity.0, Some(identity.1)).and_then(|p| p.ended()) {
-                        Ok(false) => "up",
-                        Ok(true) => "down",
-                        Err(_) => "unknown",
-                    };
+                let state = physical(identity);
                 put(&mut answer, "process_state", st(state));
             }
             return (
@@ -460,17 +542,38 @@ impl Registry {
         }
         let req_pid = number(&request, "pid");
         if req_pid == 0 || req_pid > u32::MAX as u64 {
-            return error(21, "process_unknown");
+            return error(1002, "process_unknown");
         }
         let asserted = request.get("creation_filetime").n();
-        let process = match Process::open(req_pid as u32, asserted) {
-            Ok(p) => p,
-            Err(_) => return error(21, "process_unknown_or_creation_mismatch"),
+        let process = if op == "unregister" {
+            None
+        } else {
+            match Process::open(req_pid as u32, asserted) {
+                Ok(p) if matches!(p.ended(), Ok(false)) => Some(p),
+                _ => return error(1002, "process_unknown_or_not_live"),
+            }
         };
-        if !matches!(process.ended(), Ok(false)) {
-            return error(21, "process_not_live");
+        let identity = if let Some(ref p) = process {
+            (p.pid, p.created)
+        } else if let Some(t) = asserted {
+            (req_pid as u32, t)
+        } else {
+            match Process::open(req_pid as u32, None) {
+                Ok(p) => (p.pid, p.created),
+                Err(_) => return error(1002, "process_unknown"),
+            }
+        };
+        if !request.get("registration_id").is_null()
+            && !matches!(request.get("registration_id"), J::Str(_))
+        {
+            return error(3, "registration_id_type");
         }
-        let identity = (process.pid, process.created);
+        if !request.get("codec_id").is_null()
+            && (!matches!(request.get("codec_id"), J::Str(_))
+                || request.get("codec_id").s().len() > 4096)
+        {
+            return error(3, "codec_id_type_or_size");
+        }
         let registration = request.get("registration_id").s();
         let registration = if registration.is_empty() {
             "caller"
@@ -498,14 +601,14 @@ impl Registry {
         let old_identity = ident(record.get("process"));
         if op == "unregister" {
             if prior.is_none() {
-                return error(12, "identity_conflict");
+                return error(1001, "not_registered");
             }
             let mut contributions = record.get("registrations").a().to_vec();
             let Some(contribution) = contributions
                 .iter_mut()
                 .find(|x| x.get("registration_id").s() == registration)
             else {
-                return error(20, "not_registered");
+                return error(1001, "not_registered");
             };
             if ident(contribution.get("process")) != identity {
                 return error(12, "identity_conflict");
@@ -579,17 +682,19 @@ impl Registry {
                 && old_identity != identity
                 && record.get("state").s() != "pending"
             {
-                if record.get("state").s() == "up"
-                    && Process::open(old_identity.0, Some(old_identity.1))
-                        .and_then(|p| p.ended())
-                        .map(|v| !v)
-                        .unwrap_or(true)
-                {
-                    return error(12, "live_host_conflict");
+                if physical(old_identity) != "down" {
+                    return error(12, "live_or_unknown_host_conflict");
                 }
                 let next_generation = number(&record, "generation") + 1;
                 put(&mut record, "generation", num(next_generation));
-                put(&mut record, "registrations", arr(vec![]));
+                let retained = record
+                    .get("registrations")
+                    .a()
+                    .iter()
+                    .filter(|r| r.get("kind").s() == "launcher" && r.get("state").s() == "up")
+                    .cloned()
+                    .collect();
+                put(&mut record, "registrations", arr(retained));
             }
             if let J::Obj(ref mut fields) = record {
                 fields.remove("down_basis");
@@ -602,14 +707,17 @@ impl Registry {
                 if ident(old.get("process")) == identity
                     && old.get("tags_bytes").s() == tags
                     && old.get("state").s() == "up"
-                    && record.get("socket") == &socket
-                    && record.get("codec_id") == request.get("codec_id")
+                    && old.get("socket") == &socket
+                    && old.get("codec_id") == request.get("codec_id")
                 {
                     let answer = obj(vec![
                         ("record", record.clone()),
                         ("revision", num(number(&record, "revision"))),
                         ("achieved_ack", st("os")),
                     ]);
+                    if let Some(p) = process {
+                        Self::attach(&mut s, id, p);
+                    }
                     s.dedup.insert(
                         opid.into(),
                         Saved {
@@ -629,12 +737,14 @@ impl Registry {
                 ("registration_id", st(registration)),
                 ("tags_bytes", st(tags)),
                 ("tags", parsed),
+                ("socket", socket.clone()),
+                ("codec_id", request.get("codec_id").clone()),
                 ("state", st("up")),
                 (
                     "process",
                     obj(vec![
-                        ("pid", num(process.pid)),
-                        ("creation_filetime", num(process.created)),
+                        ("pid", num(identity.0)),
+                        ("creation_filetime", num(identity.1)),
                     ]),
                 ),
                 (
@@ -652,12 +762,16 @@ impl Registry {
                     &mut record,
                     "process",
                     obj(vec![
-                        ("pid", num(process.pid)),
-                        ("creation_filetime", num(process.created)),
+                        ("pid", num(identity.0)),
+                        ("creation_filetime", num(identity.1)),
                     ]),
                 );
-                put(&mut record, "socket", socket);
-                put(&mut record, "codec_id", request.get("codec_id").clone());
+                if old_identity != identity || !socket.is_null() {
+                    put(&mut record, "socket", socket);
+                }
+                if old_identity != identity || !request.get("codec_id").is_null() {
+                    put(&mut record, "codec_id", request.get("codec_id").clone());
+                }
                 put(
                     &mut record,
                     "state",
@@ -698,8 +812,9 @@ impl Registry {
         match result {
             Ok(answer) => {
                 if op != "unregister" {
-                    Self::attach(&mut s, id, process);
+                    Self::attach(&mut s, id, process.unwrap());
                 }
+                prune(&mut s);
                 s.dedup.insert(
                     opid.into(),
                     Saved {

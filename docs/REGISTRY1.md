@@ -28,14 +28,14 @@ register_launcher4, get5, health6. Frame bound256KiB, tags65536 UTF-8 bytes,
 id384 bytes (hex-encoded backing keys stay inside kv/1's1024-byte bound), socket
 4096 bytes, op_id128 bytes. Duplicate JSON members and malformed optional integers
 refuse. tags_bytes is preserved exactly and parsed for an equivalent object;
-field names and values retain their caller's meaning. Deadline_ms is a positive
+field names and values retain their caller's meaning; JSON nesting is bounded64 levels. Deadline_ms is a positive
 relative admission/publication budget up to30s. Transport I/O has per-operation
 idle timeouts, with cancellation drained before overlapped buffers/handles close;
 there is no whole-connection wall-time guarantee against a slowly streaming peer.
 
 Refusals:1 version,2 unsupported,3 malformed,4 too_large,5 deadline,6 busy,
-7 capacity,12 conflict,14 op_id_mismatch,18 dedup_full,20 not_registered,
-21 process_unknown or creation mismatch,22 unavailable,23 incomplete. A failed
+7 capacity,12 conflict,14 op_id_mismatch,18 dedup_full,1001 not_registered,
+1002 process_unknown or creation mismatch,1003 unavailable,1004 incomplete. A failed
 enrollment permits launch. An absent registered record differs from unavailable
 daemon/store and does not assert a native process is absent. Access-denied or
 unresolvable identity never becomes an authoritative down observation.
@@ -53,13 +53,11 @@ tag map. Ending a launcher preserves a live host. Parent identity remains unknow
 unless a caller describes a relationship in its own tags.
 
 Read/write path: point read head/<hex-id> from membus kv/1; mutations first prepare
-immutable revision/<hex-id>/<revision> then conditionally publish the head at OS
+immutable revision/<hex-id>/<revision>/<content-hash> then conditionally publish the head at OS
 acknowledgement. Events are persisted in those records; membus signal delivery is
 deferred. Same op_id and normalized request repeat the original revision for10min;
-changed request refuses. Dedupe8192 entries, cached records2000/32MiB, attempted
-logical value writes128MiB per daemon run,256KiB revision bound. Matching prepared
-envelopes permit retry after uncertain head publication; a different orphan
-envelope conflicts rather than overwriting history. Diagnostics expose logical
+changed request refuses. Dedupe8192 entries/32MiB, cached records2000/32MiB, attempted
+logical value writes128MiB per daemon run,256KiB revision bound. Content-keyed envelopes keep distinct orphan attempts separate; stored bytes verify hash collisions before reuse. On uncertain head publication an exact head readback establishes its outcome; competing heads refresh the cache. Diagnostics expose logical
 attempted bytes, watcher/native handle counts and registered_only coverage.
 Immutable history accumulates across daemon runs: retention requires the future
 owner slice. No physical disk-byte or capacity claim follows from logical counts.

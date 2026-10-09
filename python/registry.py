@@ -1,8 +1,8 @@
 """Standard-library registry/1 client; metadata bytes remain caller-owned."""
-import json, socket, struct, time, uuid, sys
+import json, socket, struct, time, uuid, sys,hashlib
 MAX_FRAME=256*1024
 OP={'register':2,'unregister':3,'register_launcher':4,'get':5,'health':6}
-CODES={1:'incompatible_version',2:'unsupported',3:'malformed',4:'too_large',5:'deadline',6:'busy',7:'capacity',12:'conflict',14:'op_id_mismatch',18:'dedup_full',20:'not_registered',21:'process_unknown',22:'unavailable',23:'incomplete'}
+CODES={1:'incompatible_version',2:'unsupported',3:'malformed',4:'too_large',5:'deadline',6:'busy',7:'capacity',12:'conflict',14:'op_id_mismatch',18:'dedup_full',1001:'not_registered',1002:'process_unknown',1003:'unavailable',1004:'incomplete'}
 class Refusal(Exception):
     def __init__(self,code,detail):
         self.code=code;self.name=CODES.get(code,'unknown');self.detail=detail
@@ -47,7 +47,7 @@ class Client:
         return answer
     def call(self,op,**fields):
         value={'op':op,'deadline_ms':int(self.timeout*1000),**fields}
-        if op in ('register','unregister','register_launcher'):value.setdefault('op_id',str(uuid.uuid4()))
+        if op in ('register','unregister','register_launcher'):value.setdefault('op_id','auto:'+hashlib.sha256(payload({k:v for k,v in value.items() if k not in ('deadline_ms','op_id')})).hexdigest())
         return self.exchange(OP[op],value)
     def register(self,id,pid,tags_bytes='{}',**fields):return self.call('register',id=id,pid=pid,tags_bytes=tags_bytes,**fields)
     def unregister(self,id,pid,creation_filetime,**fields):return self.call('unregister',id=id,pid=pid,creation_filetime=creation_filetime,**fields)

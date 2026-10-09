@@ -65,12 +65,24 @@ pub struct Client {
 impl Client {
     pub fn connect(address: &str, timeout_ms: u32) -> io::Result<Self> {
         let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        let until = Instant::now() + timeout;
         let stream: Box<dyn Connection> = if address.starts_with(r"\\.\pipe\") {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(0x40000000)
-                .open(address)?;
+            let f = loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(0x40000000)
+                    .open(address)
+                {
+                    Ok(f) => break f,
+                    Err(e) => {
+                        if Instant::now() >= until {
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
             Box::new(Pipe::new(f, timeout_ms.max(1)))
         } else {
             let stream =
@@ -82,12 +94,12 @@ impl Client {
         let mut client = Self {
             stream: Bounded {
                 inner: stream,
-                until: Instant::now() + timeout,
+                until,
             },
             request: 0,
             timeout_ms: timeout_ms.max(1),
         };
-        client.exchange(1, &obj(vec![("protocol", st("membus.registry/1"))]))?;
+        client.exchange_before(1, &obj(vec![("protocol", st("membus.registry/1"))]), until)?;
         Ok(client)
     }
     pub fn exchange(&mut self, opcode: u8, request: &J) -> io::Result<J> {
@@ -97,7 +109,27 @@ impl Client {
             .unwrap_or(self.timeout_ms as u64)
             .max(1)
             .min(self.timeout_ms as u64);
-        self.stream.until = Instant::now() + Duration::from_millis(budget);
+        self.exchange_before(
+            opcode,
+            request,
+            Instant::now() + Duration::from_millis(budget),
+        )
+    }
+    pub fn exchange_before(&mut self, opcode: u8, request: &J, until: Instant) -> io::Result<J> {
+        self.stream.until = until;
+        self.stream.budget()?;
+        let mut request = request.clone();
+        if opcode != 1 {
+            request.put(
+                "deadline_ms",
+                crate::json::num(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .max(1),
+                ),
+            );
+        }
         self.request += 1;
         let encoded = frame(opcode, self.request, request.encode().as_bytes());
         if encoded.len() > MAX_FRAME + 4 {

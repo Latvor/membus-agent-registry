@@ -81,6 +81,8 @@ impl J {
                         '\n' => s.push_str("\\n"),
                         '\r' => s.push_str("\\r"),
                         '\t' => s.push_str("\\t"),
+                        '\u{8}' => s.push_str("\\b"),
+                        '\u{c}' => s.push_str("\\f"),
                         c if c < ' ' => s.push_str(&format!("\\u{:04x}", c as u32)),
                         c => s.push(c),
                     }
