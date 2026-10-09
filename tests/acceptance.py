@@ -44,6 +44,8 @@ try:
     assert record['registrations'][0]['tags']==json.loads(tags)
     assert peer.get('a')['record']['state']=='up'
     assert peer.register('a',h.pid,tags,creation_filetime=created,op_id='a-up')['revision']==1
+    implicit=peer.register('implicit',h.pid,tags)
+    assert peer.register('implicit',h.pid,tags,creation_filetime=created)['revision']==implicit['revision']
     checks={}
     checks['changed_op_id']=refused(lambda:peer.register('a',h.pid,'{}',op_id='a-up'),14)
     checks['stale']=refused(lambda:peer.get('a',expected_revision=0),12)

@@ -1,5 +1,5 @@
 """Standard-library registry/1 client; metadata bytes remain caller-owned."""
-import json, socket, struct, time, uuid, sys,hashlib
+import json, socket, struct, time, uuid, sys,hashlib,os,ctypes
 MAX_FRAME=256*1024
 OP={'register':2,'unregister':3,'register_launcher':4,'get':5,'health':6}
 CODES={1:'incompatible_version',2:'unsupported',3:'malformed',4:'too_large',5:'deadline',6:'busy',7:'capacity',12:'conflict',14:'op_id_mismatch',18:'dedup_full',1001:'not_registered',1002:'process_unknown',1003:'unavailable',1004:'incomplete'}
@@ -47,6 +47,17 @@ class Client:
         return answer
     def call(self,op,**fields):
         value={'op':op,'deadline_ms':int(self.timeout*1000),**fields}
+        if op in ('register','register_launcher') and 'creation_filetime' not in value and os.name=='nt':
+            k=ctypes.WinDLL('kernel32',use_last_error=True)
+            k.OpenProcess.argtypes=[ctypes.c_uint,ctypes.c_int,ctypes.c_uint];k.OpenProcess.restype=ctypes.c_void_p
+            k.GetProcessTimes.argtypes=[ctypes.c_void_p]+[ctypes.POINTER(ctypes.c_ulonglong)]*4;k.CloseHandle.argtypes=[ctypes.c_void_p]
+            try:h=k.OpenProcess(0x1000,False,int(value['pid']))
+            except (ValueError,TypeError,KeyError):h=None
+            if h:
+                try:
+                    times=[ctypes.c_ulonglong() for _ in range(4)]
+                    if k.GetProcessTimes(h,*[ctypes.byref(x) for x in times]):value['creation_filetime']=times[0].value
+                finally:k.CloseHandle(h)
         if op in ('register','unregister','register_launcher'):value.setdefault('op_id','auto:'+hashlib.sha256(payload({k:v for k,v in value.items() if k not in ('deadline_ms','op_id')})).hexdigest())
         return self.exchange(OP[op],value)
     def register(self,id,pid,tags_bytes='{}',**fields):return self.call('register',id=id,pid=pid,tags_bytes=tags_bytes,**fields)
