@@ -1,0 +1,77 @@
+# Registry/1 M1 and M2
+
+First client: the runtime submits agent session ids, exact host PID and optional
+kernel creation FILETIME with a caller-chosen opaque JSON tag object. The registry
+reads no provider profile, session file or transcript. Fleet's PID/creation-time
+and Job Object work is prior identity work; this diagnostic registry supplies no
+tree ownership, kill authority or exclusivity guarantee. Runtime loop entries
+remain the runtime's responsibility.
+
+Windows, Rust standard library and Win32 FFI; no third-party dependencies. The
+Python client uses its standard library and the authored membus pipe adapter.
+Build offline with Cargo.lock. Native pipe access allows current user and SYSTEM;
+the per-user Global mutex prevents concurrent daemon ownership. TCP loopback is
+an unauthenticated test transport; use the named pipe for user-scoped integration.
+
+CLI: `serve pipe ADDRESS --membus-pipe PIPE NAMESPACE`; `register ID PID [SOCKET]`,
+`register_launcher ID PID`, `unregister ID --pid PID --creation-filetime FILETIME`,
+`get ID`, `health`. Client options: `--endpoint`, `--deadline-ms` (default250),
+`--tags-json`, `--registration-id`, `--op-id`, `--expected-revision`, `--codec-id`.
+`unregister ID` uses REGISTRY_CALLER_PID when explicit PID is absent. Native hooks
+are caller-owned adapters that pass their native host identity, not the hook PID.
+The Rust library exports Client and the Python library exports Client/Refusal.
+
+Wire version membus.registry/1: little-endian u32 body length, u16 major1/minor0,
+u8 opcode, u64 request id, UTF-8 JSON object; replies use opcode|128, same id and
+u16 refusal code before JSON. Hello opcode1 names protocol; register2, unregister3,
+register_launcher4, get5, health6. Frame bound256KiB, tags65536 UTF-8 bytes,
+id384 bytes (hex-encoded backing keys stay inside kv/1's1024-byte bound), socket
+4096 bytes, op_id128 bytes. Duplicate JSON members and malformed optional integers
+refuse. tags_bytes is preserved exactly and parsed for an equivalent object;
+field names and values retain their caller's meaning. Deadline_ms is a positive
+relative admission/publication budget up to30s. Transport I/O has per-operation
+idle timeouts, with cancellation drained before overlapped buffers/handles close;
+there is no whole-connection wall-time guarantee against a slowly streaming peer.
+
+Refusals:1 version,2 unsupported,3 malformed,4 too_large,5 deadline,6 busy,
+7 capacity,12 conflict,14 op_id_mismatch,18 dedup_full,20 not_registered,
+21 process_unknown or creation mismatch,22 unavailable,23 incomplete. A failed
+enrollment permits launch. An absent registered record differs from unavailable
+daemon/store and does not assert a native process is absent. Access-denied or
+unresolvable identity never becomes an authoritative down observation.
+
+Register opens SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION and reads creation
+time from that handle. One watcher is shared per (PID,creationFILETIME), across
+ids. Completed zero-time WaitForSingleObject polls every20ms leave no pending wait.
+On process end the watcher handle closes before persistence retries; matching
+contributions and the current primary identity become kernel-down. Stale callbacks
+match exact identities and cannot down a replacement generation. Caller unregister
+ends its contribution while native process lifetime remains independent. An ended
+registration can be replaced by another native identity with a new generation.
+Launcher registration is pending; host registration joins without losing either
+tag map. Ending a launcher preserves a live host. Parent identity remains unknown
+unless a caller describes a relationship in its own tags.
+
+Read/write path: point read head/<hex-id> from membus kv/1; mutations first prepare
+immutable revision/<hex-id>/<revision> then conditionally publish the head at OS
+acknowledgement. Events are persisted in those records; membus signal delivery is
+deferred. Same op_id and normalized request repeat the original revision for10min;
+changed request refuses. Dedupe8192 entries, cached records2000/32MiB, attempted
+logical value writes128MiB per daemon run,256KiB revision bound. Matching prepared
+envelopes permit retry after uncertain head publication; a different orphan
+envelope conflicts rather than overwriting history. Diagnostics expose logical
+attempted bytes, watcher/native handle counts and registered_only coverage.
+Immutable history accumulates across daemon runs: retention requires the future
+owner slice. No physical disk-byte or capacity claim follows from logical counts.
+
+M3 restart reconciliation, complete namespace enumeration/host lookup/counts,
+persistent dedupe/reconnect and signals remain deferred. A daemon restart can
+point-load records but has not reconstructed their watcher coverage; use get's
+fresh exact process_state diagnostic, not stored registration state as a new
+lifetime guarantee. Recovery, live adoption and primary use belong the next owner
+commission. Test outputs and source/binary binding are located in the e6 Act return.
+
+Basis: PLAN.md at eba28f1, lane83 eco390–391, fleet prior work at
+7d9033c history/fleet_r11/src/fleet.mjs:10–28. Design record SHA256
+074d22267522e57ad4ed32e1d95aef64833358a41fc9908e1bf958d99d2ffcb6;
+store survey SHA256 b128d2588930d54819fceae4047299e4591535763f7048d89c4cf31a9fcfd10f.

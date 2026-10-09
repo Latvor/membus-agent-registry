@@ -1,0 +1,55 @@
+"""Standard-library registry/1 client; metadata bytes remain caller-owned."""
+import json, socket, struct, time, uuid, sys
+MAX_FRAME=256*1024
+OP={'register':2,'unregister':3,'register_launcher':4,'get':5,'health':6}
+CODES={1:'incompatible_version',2:'unsupported',3:'malformed',4:'too_large',5:'deadline',6:'busy',7:'capacity',12:'conflict',14:'op_id_mismatch',18:'dedup_full',20:'not_registered',21:'process_unknown',22:'unavailable',23:'incomplete'}
+class Refusal(Exception):
+    def __init__(self,code,detail):
+        self.code=code;self.name=CODES.get(code,'unknown');self.detail=detail
+        super().__init__(f'{self.name}: {detail}')
+def payload(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf8')
+def frame(op,rid,value):
+    b=struct.pack('<HHBQ',1,0,op,rid)+payload(value)
+    return struct.pack('<I',len(b))+b
+class Client:
+    def __init__(self,address,timeout=5,membus_client_dir=None):
+        self.address=address;self.timeout=timeout;self.rid=0;self.pipe=address.startswith('\\\\.\\pipe\\')
+        if self.pipe:
+            if membus_client_dir:sys.path.insert(0,membus_client_dir)
+            from membus import Pipe
+            self.channel=Pipe(address,int(time.time()*1000+timeout*1000))
+        else:
+            host,port=address.rsplit(':',1);self.channel=socket.create_connection((host,int(port)),timeout);self.channel.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        self.hello=self.exchange(1,{'protocol':'membus.registry/1'})
+    def read(self,n,deadline):
+        b=bytearray()
+        while len(b)<n:
+            if self.pipe:part=self.channel.io(None,n-len(b),deadline,False)
+            else:self.channel.settimeout(max(.001,(deadline-time.time()*1000)/1000));part=self.channel.recv(n-len(b))
+            if not part:raise ConnectionError('partial registry reply')
+            b.extend(part)
+        return bytes(b)
+    def exchange(self,op,value):
+        self.rid+=1;encoded=frame(op,self.rid,value)
+        if len(encoded)>MAX_FRAME+4:raise Refusal(4,'client frame bound')
+        deadline=int(time.time()*1000+self.timeout*1000)
+        if self.pipe:
+            at=0
+            while at<len(encoded):at+=self.channel.io(encoded[at:],len(encoded)-at,deadline,True)
+        else:self.channel.sendall(encoded)
+        n,=struct.unpack('<I',self.read(4,deadline))
+        if not 15<=n<=MAX_FRAME:raise ValueError('reply frame bound')
+        b=self.read(n,deadline);major,minor,reply_op,rid,code=struct.unpack('<HHBQH',b[:15])
+        if (major,minor,reply_op,rid)!=(1,0,op|128,self.rid):raise ValueError('reply association')
+        answer=json.loads(b[15:])
+        if code:raise Refusal(code,answer)
+        return answer
+    def call(self,op,**fields):
+        value={'op':op,'deadline_ms':int(self.timeout*1000),**fields}
+        if op in ('register','unregister','register_launcher'):value.setdefault('op_id',str(uuid.uuid4()))
+        return self.exchange(OP[op],value)
+    def register(self,id,pid,tags_bytes='{}',**fields):return self.call('register',id=id,pid=pid,tags_bytes=tags_bytes,**fields)
+    def unregister(self,id,pid,creation_filetime,**fields):return self.call('unregister',id=id,pid=pid,creation_filetime=creation_filetime,**fields)
+    def get(self,id,**fields):return self.call('get',id=id,**fields)
+    def health(self):return self.call('health')
+    def close(self):self.channel.close()
