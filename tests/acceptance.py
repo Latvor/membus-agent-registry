@@ -84,6 +84,11 @@ try:
     assert peer.get('reused-head')['record']['process_state']=='down'
     replacement=peer.register('reused-head',h2.pid,'{"replacement":true}',creation_filetime=c2,op_id='reuse-replacement')['record']
     assert replacement['generation']==2 and all(r['tags_bytes']!='{"old":true}' for r in replacement['registrations'])
+    before_conflict=peer.register('recovery',h2.pid,'{"original":1}',creation_filetime=c2,op_id='recovery-base')['record']
+    server.client.put('registry-test','head/'+b'recovery'.hex(),json.dumps(before_conflict).encode(),ack=1,op_id='competing-head-version')
+    refused(lambda:peer.register('recovery',h2.pid,'{"orphan":1}',creation_filetime=c2,expected_revision=1,op_id='conflicting-publication'),12)
+    recovered=peer.register('recovery',h2.pid,'{"recovered":1}',creation_filetime=c2,expected_revision=1,op_id='after-conflict')['record']
+    assert recovered['revision']==2 and recovered['registrations'][0]['tags_bytes']=='{"recovered":1}'
     launcher=host();hosts.append(launcher);lc=identity(launcher)
     pending=peer.call('register_launcher',id='joined',pid=launcher.pid,creation_filetime=lc,tags_bytes='{"launch":1}',registration_id='launcher')['record']
     assert pending['state']=='pending' and pending['event']['kind']=='launcher-pending'

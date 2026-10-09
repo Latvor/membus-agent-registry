@@ -394,7 +394,7 @@ impl Registry {
     }
     pub fn dispatch(&self, opcode: u8, raw: &[u8]) -> (u16, J) {
         let started = Instant::now();
-        let request = match std::str::from_utf8(raw).ok().and_then(|x| parse(x).ok()) {
+        let mut request = match std::str::from_utf8(raw).ok().and_then(|x| parse(x).ok()) {
             Some(J::Obj(o)) => J::Obj(o),
             _ => return error(3, "malformed"),
         };
@@ -424,7 +424,8 @@ impl Registry {
                 ]),
             );
         }
-        let op = request.get("op").s();
+        let op_name = request.get("op").s().to_string();
+        let op = op_name.as_str();
         for field in ["creation_filetime", "expected_revision"] {
             if !request.get(field).is_null() && request.get(field).n().is_none() {
                 return error(3, "integer_field_type");
@@ -479,7 +480,8 @@ impl Registry {
                 ]),
             );
         }
-        let id = request.get("id").s();
+        let id_name = request.get("id").s().to_string();
+        let id = id_name.as_str();
         if id.is_empty() || id.len() > 384 {
             return error(3, "invalid_id");
         }
@@ -510,6 +512,16 @@ impl Registry {
                     ("coverage", st("registered_only")),
                 ]),
             );
+        }
+        if (op == "register" || op == "register_launcher")
+            && request.get("creation_filetime").is_null()
+        {
+            match Process::open(number(&request, "pid") as u32, None) {
+                Ok(p) => {
+                    put(&mut request, "creation_filetime", num(p.created));
+                }
+                Err(_) => return error(1002, "process_unknown"),
+            }
         }
         let opid = request.get("op_id").s();
         if opid.is_empty() || opid.len() > 128 {
