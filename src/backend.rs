@@ -11,6 +11,11 @@ use std::{
 pub struct Kv {
     client: Client<Pipe>,
 }
+// A record stays at most MAX_FRAME - 128 bytes. Conditional KV publication
+// additionally carries a 46-byte fixed body and three identifiers of at most
+// membus::MAX_ID bytes: 262016 + 46 + 3*1024 = 265134, below this finite offer.
+// This does not change registry/1 ingress or record admission.
+const KV_FRAME: usize = 512 * 1024;
 fn deadline(timeout: u32) -> Deadline {
     Deadline {
         unix_ms: membus::now_ms().saturating_add(timeout as u64),
@@ -21,7 +26,7 @@ impl Kv {
     pub fn connect(path: &str, timeout: u32) -> Result<Self, Error> {
         Client::connect_pipe(
             Path::new(path),
-            Options::new("registry-stdlib", crate::MAX_FRAME),
+            Options::new("registry-stdlib", KV_FRAME),
             deadline(timeout).local,
         )
         .map(|client| Self { client })
