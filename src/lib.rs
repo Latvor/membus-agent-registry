@@ -1,6 +1,6 @@
+mod backend;
 pub mod client;
 pub mod json;
-mod kv;
 pub mod native;
 mod pipe_io;
 use json::{arr, num, obj, parse, st, J};
@@ -47,17 +47,58 @@ fn ident(j: &J) -> (u32, u64) {
 fn error(code: u16, text: &str) -> (u16, J) {
     (code, obj(vec![("error", st(text))]))
 }
-fn kv_code(e: std::io::Error) -> u16 {
-    if let Some(n) = e
-        .to_string()
-        .strip_prefix("kv_refusal:")
-        .and_then(|x| x.parse::<u16>().ok())
-    {
-        n
-    } else if e.kind() == std::io::ErrorKind::TimedOut {
-        17
-    } else {
-        1003
+fn kv_code(e: membus::client::Error) -> u16 {
+    use membus::client::Error;
+    match e {
+        Error::Refused(r) => r.code,
+        Error::Uncertain { cause, .. } => match *cause {
+            Error::Refused(r) => r.code,
+            Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => 17,
+            _ => 16,
+        },
+        Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => 17,
+        _ => 1003,
+    }
+}
+#[cfg(test)]
+mod backend_error_tests {
+    use super::kv_code;
+    use membus::client::{Error, Refusal};
+    #[test]
+    fn shared_backend_errors_keep_committed_pending_and_unknown_distinct() {
+        for code in [12, 19, 16, 17] {
+            let r = Refusal {
+                code,
+                name: "fixture".into(),
+                transient: code != 12,
+            };
+            assert_eq!(kv_code(Error::Refused(r)), code);
+        }
+        let uncertain = |cause| Error::Uncertain {
+            epoch: 7,
+            operation_id: "original-caller-id".into(),
+            cause: Box::new(cause),
+        };
+        assert_eq!(
+            kv_code(uncertain(Error::Protocol("wrong achieved ack"))),
+            16
+        );
+        assert_eq!(
+            kv_code(uncertain(Error::Transport(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "owned timeout"
+            )))),
+            17
+        );
+        assert_eq!(
+            kv_code(uncertain(Error::Refused(Refusal {
+                code: 17,
+                name: "pending_timeout_uncertain".into(),
+                transient: true
+            }))),
+            17
+        );
+        assert_eq!(kv_code(Error::Protocol("read association")), 1003);
     }
 }
 fn physical(identity: (u32, u64)) -> &'static str {
@@ -144,7 +185,7 @@ impl Registry {
         if s.records.contains_key(id) {
             return Ok(());
         }
-        let mut kv = kv::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
+        let mut kv = backend::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
         if let Some((version, bytes)) = kv
             .get(&self.namespace, &format!("head/{}", key(id)), timeout)
             .map_err(kv_code)?
@@ -215,7 +256,7 @@ impl Registry {
                 Ok(n.min(u32::MAX as u128) as u32)
             }
         };
-        let mut kv = kv::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
+        let mut kv = backend::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
         // Immutable revision envelope is prepared before the conditional head publication.
         // Readers resolve committed events through the head; an orphan envelope is pending.
         let mut digest = std::collections::hash_map::DefaultHasher::new();
@@ -260,11 +301,27 @@ impl Registry {
             Ok(v) => v,
             Err(e) => {
                 let code = kv_code(e);
-                if let Ok(Some((v, data))) = kv.get(
-                    &self.namespace,
-                    &format!("head/{}", key(id)),
-                    remaining().unwrap_or(1),
-                ) {
+                // An uncertain/malformed exchange poisons its connection. A fresh
+                // connection is used only for this explicit application-owned GET
+                // reconciliation, never to replay the conditional mutation.
+                let reconcile = if kv.is_usable() {
+                    kv.get(
+                        &self.namespace,
+                        &format!("head/{}", key(id)),
+                        remaining().unwrap_or(1),
+                    )
+                } else {
+                    backend::Kv::connect(&self.kv_pipe, remaining().unwrap_or(1)).and_then(
+                        |mut next| {
+                            next.get(
+                                &self.namespace,
+                                &format!("head/{}", key(id)),
+                                remaining().unwrap_or(1),
+                            )
+                        },
+                    )
+                };
+                if let Ok(Some((v, data))) = reconcile {
                     if data == bytes.as_bytes() {
                         s.records.insert(id.to_string(), (v, record.clone()));
                         return Ok(obj(vec![

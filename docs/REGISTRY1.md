@@ -8,8 +8,10 @@ tree ownership, kill authority or exclusivity guarantee. Runtime loop entries
 remain the runtime's responsibility.
 
 Windows, Rust standard library and Win32 FFI; no third-party dependencies. The
-Python client uses its standard library and the authored membus pipe adapter.
-Build offline with Cargo.lock. Native pipe access allows current user and SYSTEM;
+Python client uses its standard library. The Rust daemon's storage backend uses
+the public `membus::client::Client`, pinned to an exact published Git revision in
+Cargo.toml/Cargo.lock. Fetch that dependency once, then build offline/locked.
+Native pipe access allows current user and SYSTEM;
 the per-user Global mutex prevents concurrent daemon ownership. TCP loopback is
 an unauthenticated test transport; use the named pipe for user-scoped integration.
 
@@ -34,7 +36,8 @@ idle timeouts, with cancellation drained before overlapped buffers/handles close
 there is no whole-connection wall-time guarantee against a slowly streaming peer.
 
 Refusals:1 version,2 unsupported,3 malformed,4 too_large,5 deadline,6 busy,
-7 capacity,12 conflict,14 op_id_mismatch,18 dedup_full,1001 not_registered,
+7 capacity,12 conflict,14 op_id_mismatch,16 io_failed_uncertain,
+17 pending_timeout_uncertain,18 dedup_full,19 pending_conflict,1001 not_registered,
 1002 process_unknown or creation mismatch,1003 unavailable,1004 incomplete. A failed
 enrollment permits launch. An absent registered record differs from unavailable
 daemon/store and does not assert a native process is absent. Access-denied or

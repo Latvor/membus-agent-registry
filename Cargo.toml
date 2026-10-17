@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+membus = { git = "https://github.com/nestharus/membus.git", rev = "6ddda67ad9558282b2c76a14181acf24ed42fdee" }
 
 [profile.release]
 panic = "unwind"
