@@ -1,6 +1,7 @@
 mod backend;
 pub mod client;
 pub mod json;
+mod m3;
 pub mod native;
 mod pipe_io;
 use json::{arr, num, obj, parse, st, J};
@@ -138,6 +139,7 @@ struct Watch {
     ids: Vec<String>,
 }
 struct State {
+    m3: m3::Views,
     records: HashMap<String, (u64, J)>,
     watch: HashMap<(u32, u64), Watch>,
     pending_down: HashMap<(u32, u64), Vec<String>>,
@@ -164,6 +166,7 @@ impl Registry {
             namespace,
             epoch: (ms << 16) ^ std::process::id() as u64,
             state: Mutex::new(State {
+                m3: m3::Views::default(),
                 records: HashMap::new(),
                 watch: HashMap::new(),
                 pending_down: HashMap::new(),
@@ -174,9 +177,12 @@ impl Registry {
                 retry_after: Instant::now(),
             }),
         });
-        let watch = r.clone();
+        let watch = Arc::downgrade(&r);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(20));
+            let Some(watch) = watch.upgrade() else {
+                break;
+            };
             watch.poll();
         });
         r
@@ -368,6 +374,13 @@ impl Registry {
         let Ok(mut s) = self.state.try_lock() else {
             return;
         };
+        if Instant::now() >= s.m3.refresh_after {
+            if let Err(code) = self.rebuild(&mut s, Instant::now() + Duration::from_secs(2)) {
+                s.m3.complete = false;
+                s.m3.last_error = code;
+                s.m3.refresh_after = Instant::now() + Duration::from_secs(5);
+            }
+        }
         let errors = s
             .watch
             .values()
@@ -476,6 +489,12 @@ impl Registry {
                             st("register_launcher"),
                             st("get"),
                             st("health"),
+                            st("inspect_host"),
+                            st("by_process"),
+                            st("list"),
+                            st("counts"),
+                            st("subscribe"),
+                            st("unsubscribe"),
                         ]),
                     ),
                 ]),
@@ -494,6 +513,12 @@ impl Registry {
             "register_launcher" => 4,
             "get" => 5,
             "health" => 6,
+            "inspect_host" => 5,
+            "by_process" => 7,
+            "list" => 8,
+            "counts" => 9,
+            "subscribe" => 10,
+            "unsubscribe" => 11,
             _ => return error(2, "unsupported"),
         };
         if opcode != expected {
@@ -533,9 +558,28 @@ impl Registry {
                     ("logical_persisted_bytes", num(s.logical_bytes)),
                     ("epoch", num(self.epoch)),
                     ("coverage", st("registered_only")),
-                    ("restart_reconciliation", st("M3 deferred")),
+                    (
+                        "restart_reconciliation",
+                        st(if s.m3.complete {
+                            "complete"
+                        } else {
+                            "incomplete"
+                        }),
+                    ),
+                    ("reconciliation_error", num(s.m3.last_error)),
                 ]),
             );
+        }
+        if matches!(opcode, 7..=11) {
+            return match self.m3_dispatch(
+                &mut s,
+                opcode,
+                &request,
+                started + Duration::from_millis(budget),
+            ) {
+                Ok(v) => (0, v),
+                Err(code) => error(code, "m3_unavailable_or_incomplete"),
+            };
         }
         let id_name = request.get("id").s().to_string();
         let id = id_name.as_str();
@@ -545,7 +589,7 @@ impl Registry {
         if let Err(code) = self.load(&mut s, id, timeout) {
             return error(code, "unavailable_or_incomplete");
         }
-        if op == "get" {
+        if op == "get" || op == "inspect_host" {
             let Some((_, record)) = s.records.get(id) else {
                 return error(1001, "not_registered");
             };
@@ -566,6 +610,7 @@ impl Registry {
                 0,
                 obj(vec![
                     ("record", answer),
+                    ("epoch", num(self.epoch)),
                     ("coverage", st("registered_only")),
                 ]),
             );
@@ -590,6 +635,24 @@ impl Registry {
             fields.remove("op_id");
         }
         let fingerprint = fp.encode();
+        if let Some((_, record)) = s.records.get(id) {
+            if record.get("last_op_id").s() == opid {
+                if record.get("last_request_fingerprint").is_null() {
+                    return error(1004, "legacy_operation_fingerprint_unavailable");
+                }
+                if record.get("last_request_fingerprint").s() != fingerprint {
+                    return error(14, "op_id_mismatch");
+                }
+                return (
+                    0,
+                    obj(vec![
+                        ("record", record.clone()),
+                        ("revision", num(number(record, "revision"))),
+                        ("achieved_ack", st("os")),
+                    ]),
+                );
+            }
+        }
         s.dedup
             .retain(|_, v| v.at.elapsed() < Duration::from_secs(600));
         if let Some(saved) = s.dedup.get(opid) {
@@ -862,6 +925,11 @@ impl Registry {
         if started.elapsed().as_millis() >= budget as u128 {
             return error(5, "deadline");
         }
+        put(
+            &mut record,
+            "last_request_fingerprint",
+            st(fingerprint.clone()),
+        );
         let result = self.commit(
             &mut s,
             id,

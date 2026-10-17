@@ -44,6 +44,12 @@ fn main() -> io::Result<()> {
         "register_launcher" => 4,
         "get" => 5,
         "health" => 6,
+        "inspect_host" => 5,
+        "by_process" => 7,
+        "list" => 8,
+        "counts" => 9,
+        "subscribe" => 10,
+        "unsubscribe" => 11,
         _ => {
             return Err(io::Error::other(
                 "register|unregister|register_launcher|get|health",
@@ -53,9 +59,36 @@ fn main() -> io::Result<()> {
     let mut request = obj(vec![("op", st(cmd)), ("deadline_ms", num(250))]);
     let mut endpoint = r"\\.\pipe\LOCAL\membus-agent-registry-v1".to_string();
     let mut i = 2;
-    if cmd != "health" {
+    if matches!(
+        cmd,
+        "register" | "unregister" | "register_launcher" | "get" | "inspect_host"
+    ) {
         let id = args.get(i).ok_or_else(|| io::Error::other("id required"))?;
         request.put("id", st(id));
+        i += 1;
+    }
+    if cmd == "by_process" {
+        for field in ["pid", "creation_filetime"] {
+            let value = args
+                .get(i)
+                .ok_or_else(|| io::Error::other("exact process identity required"))?
+                .parse::<u64>()
+                .map_err(io::Error::other)?;
+            request.put(field, num(value));
+            i += 1;
+        }
+    }
+    if cmd == "subscribe" || cmd == "unsubscribe" {
+        request.put(
+            if cmd == "subscribe" {
+                "endpoint"
+            } else {
+                "subscription"
+            },
+            st(args
+                .get(i)
+                .ok_or_else(|| io::Error::other("endpoint/token required"))?),
+        );
         i += 1;
     }
     if cmd == "register" || cmd == "register_launcher" {
@@ -78,14 +111,20 @@ fn main() -> io::Result<()> {
             .ok_or_else(|| io::Error::other("option value"))?;
         match name.as_str() {
             "--endpoint" => endpoint = value.clone(),
-            "--pid" | "--creation-filetime" | "--deadline-ms" | "--expected-revision" => request
-                .put(
-                    &name[2..].replace('-', "_"),
-                    num(value.parse::<u64>().map_err(io::Error::other)?),
-                ),
+            "--pid"
+            | "--creation-filetime"
+            | "--deadline-ms"
+            | "--expected-revision"
+            | "--limit" => request.put(
+                &name[2..].replace('-', "_"),
+                num(value.parse::<u64>().map_err(io::Error::other)?),
+            ),
             "--tags-json" => request.put("tags_bytes", st(value)),
             "--op-id" | "--registration-id" | "--codec-id" => {
                 request.put(&name[2..].replace('-', "_"), st(value))
+            }
+            "--cursor" | "--state" | "--tag-key" | "--tag-value-bytes" => {
+                request.put(&name[2..].replace('-', "_"), st(value));
             }
             _ => return Err(io::Error::other("unknown option")),
         };

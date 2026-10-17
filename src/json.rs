@@ -138,6 +138,40 @@ pub fn parse(s: &str) -> Result<J, String> {
     }
     Ok(v)
 }
+/// Preserve the source encoding of a top-level opaque tag value.
+pub fn member_bytes<'a>(s: &'a str, name: &str) -> Result<Option<&'a str>, String> {
+    if !matches!(parse(s)?, J::Obj(_)) {
+        return Err("object required".into());
+    }
+    let mut p = P {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.ws();
+    p.i += 1;
+    p.ws();
+    if p.b.get(p.i) == Some(&b'}') {
+        return Ok(None);
+    }
+    loop {
+        p.ws();
+        let key = p.string()?;
+        p.ws();
+        p.i += 1;
+        p.ws();
+        let start = p.i;
+        p.value(1)?;
+        let end = p.i;
+        if key == name {
+            return Ok(Some(&s[start..end]));
+        }
+        p.ws();
+        if p.b.get(p.i) == Some(&b'}') {
+            return Ok(None);
+        }
+        p.i += 1;
+    }
+}
 struct P<'a> {
     b: &'a [u8],
     i: usize,

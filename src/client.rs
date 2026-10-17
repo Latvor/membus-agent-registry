@@ -63,6 +63,55 @@ pub struct Client {
     timeout_ms: u32,
 }
 impl Client {
+    /// Caller owns/listens on endpoint before this call and buffers arriving hints.
+    pub fn subscribe(&mut self, endpoint: &str) -> io::Result<J> {
+        self.exchange(
+            10,
+            &obj(vec![("op", st("subscribe")), ("endpoint", st(endpoint))]),
+        )
+    }
+    /// Hints carry no authority and never patch a cached record. Re-read current head.
+    /// A foreign subscription/store epoch or daemon restart requires resubscription.
+    pub fn reconcile_hint(
+        &mut self,
+        subscription: &J,
+        hint: &membus::client::Change,
+    ) -> io::Result<J> {
+        let token: String = hint
+            .subscription
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if subscription.get("subscription").s() != token
+            || subscription.get("namespace").s() != hint.namespace
+            || subscription.get("store_epoch").n()
+                != Some(u64::from_le_bytes(hint.cursor[..8].try_into().unwrap()))
+        {
+            return Err(io::Error::other("subscription changed; reconnect required"));
+        }
+        let key = hint
+            .key
+            .strip_prefix("head/")
+            .ok_or_else(|| io::Error::other("not a registry head hint"))?;
+        if key.len() % 2 != 0
+            || key.len() > 768
+            || !key
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(io::Error::other("head hint key"));
+        }
+        let bytes: Vec<u8> = (0..key.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&key[i..i + 2], 16).unwrap())
+            .collect();
+        let id = String::from_utf8(bytes).map_err(io::Error::other)?;
+        let answer = self.exchange(5, &obj(vec![("op", st("get")), ("id", st(id))]))?;
+        if answer.get("epoch") != subscription.get("epoch") {
+            return Err(io::Error::other("registry restarted; reconnect required"));
+        }
+        Ok(answer)
+    }
     pub fn connect(address: &str, timeout_ms: u32) -> io::Result<Self> {
         let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
         let until = Instant::now() + timeout;

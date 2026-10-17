@@ -1,4 +1,4 @@
-# Registry/1 M1 and M2
+# Registry/1 implementation
 
 First client: the runtime submits agent session ids, exact host PID and optional
 kernel creation FILETIME with a caller-chosen opaque JSON tag object. The registry
@@ -65,12 +65,37 @@ attempted bytes, watcher/native handle counts and registered_only coverage.
 Immutable history accumulates across daemon runs: retention requires the future
 owner slice. No physical disk-byte or capacity claim follows from logical counts.
 
-M3 restart reconciliation, complete namespace enumeration/host lookup/counts,
-persistent dedupe/reconnect and signals remain deferred. A daemon restart can
-point-load records but has not reconstructed their watcher coverage; use get's
-fresh exact process_state diagnostic, not stored registration state as a new
-lifetime guarantee. Recovery, live adoption and primary use belong the next owner
-commission. Test outputs and source/binary binding are located in the e6 Act return.
+M3 source adds inspect_host (get opcode5), by_process7, list8, counts9,
+subscribe10 and unsubscribe11. Reconstruction captures committed head keys through
+the shared SDK's pinned snapshot and pages: at most2000 heads/16MiB. Invalid or
+incomplete scans retain the previous cache and report incomplete. Up contributions
+reattach one exact-identity watcher; proven dead identities enter the existing
+conditional down path. Unknown identity never becomes down. The watcher refreshes
+every60s and retries failed reconstruction after5s.
+
+Queries retain at most8 pinned views/32MiB for30s, with128 records/page and the
+existing frame bound. Continue with the complete original query and returned
+cursor. Exact tag-value source bytes retain internal whitespace and number
+spelling. Counts are distinct registered IDs; up requires up registration state
+and a fresh exact primary process observation. Unknown is separate. Snapshot
+time/age and daemon epoch accompany the result. Complete describes the committed
+scan; more marks remaining pages. Machine-wide completeness is always false.
+
+Subscribe requires an already listening caller-owned named pipe. It registers
+committed head hints before capturing the returned snapshot. Buffer hints during
+that capture, read remaining pages, then reconcile by get. Existing membus.change/1
+frames carry head key and committed KV version without values; get returns the
+registry revision. The Rust reconcile_hint method re-reads rather than applying
+hint contents, and checks subscription/store/daemon epoch. Restart requires fresh
+subscription and snapshot. Callers refresh at most60s apart and unsubscribe when
+done. There is no automatic request pump or continuing host. Socket delivery is
+not receipt, meaningful uptake or native authority.
+
+Only the latest caller operation fingerprint survives restart; the in-memory
+retry window is not a persistent multi-operation history. Older heads without
+the fingerprint report incomplete for that repeated ID. Source and owned receiving
+do not establish installed/default adoption. Compatible store release, explicit
+SDK/adopter joins, capacity and caller enrollment/reconciliation remain required.
 
 Basis: PLAN.md at eba28f1, lane83 eco390–391, fleet prior work at
 7d9033c history/fleet_r11/src/fleet.mjs:10–28. Design record SHA256
