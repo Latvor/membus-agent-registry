@@ -146,6 +146,10 @@ fn actual_restart_shared_watchers_pinned_counts_and_incomplete_heads() {
     assert_eq!(first.get("registered").n(), Some(2));
     assert_eq!(first.get("records").a()[0].get("id").s(), "A");
     assert!(!first.get("cursor").is_null());
+    assert_eq!(
+        okay(&r, 6, request("health")).get("watcher_handles").n(),
+        Some(1)
+    );
     register(&r, "C", &me);
     q.put("cursor", first.get("cursor").clone());
     let second = okay(&r, 7, q);
@@ -175,6 +179,7 @@ fn actual_restart_shared_watchers_pinned_counts_and_incomplete_heads() {
     put(&mut bus, ns, "head/626164", b"{}".to_vec());
     assert_eq!(call(&r, 8, request("list")).0, 1004);
     let health = okay(&r, 6, request("health"));
+    assert_eq!(health.get("records").n(), Some(4));
     assert_eq!(health.get("restart_reconciliation").s(), "incomplete");
     // Failed reconstruction preserved the previous cache and exact watcher.
     let mut get = request("get");

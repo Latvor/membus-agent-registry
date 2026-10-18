@@ -150,18 +150,57 @@ struct State {
     retry_after: Instant,
 }
 pub struct Registry {
+    #[cfg(feature = "m3-test-hooks")]
+    m3_hook: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>>>,
     kv_pipe: String,
     namespace: String,
     state: Mutex<State>,
     pub epoch: u64,
 }
 impl Registry {
+    fn m3_seam(&self, phase: &str) -> Result<(), u16> {
+        #[cfg(feature = "m3-test-hooks")]
+        {
+            let hook = self.m3_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                return hook(phase);
+            }
+        }
+        let _ = phase;
+        Ok(())
+    }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn set_m3_test_hook(&self, hook: Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>) {
+        *self.m3_hook.lock().unwrap() = Some(hook);
+    }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_tick(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.retry_after = Instant::now();
+            s.m3.cleanup_after = Instant::now();
+        }
+        self.poll();
+    }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_tokens(&self) -> Vec<[u8; 16]> {
+        self.state
+            .lock()
+            .unwrap()
+            .m3
+            .subscriptions
+            .keys()
+            .copied()
+            .collect()
+    }
     pub fn new(kv_pipe: String, namespace: String) -> Arc<Self> {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
         let r = Arc::new(Self {
+            #[cfg(feature = "m3-test-hooks")]
+            m3_hook: Mutex::new(None),
             kv_pipe,
             namespace,
             epoch: (ms << 16) ^ std::process::id() as u64,
@@ -381,6 +420,7 @@ impl Registry {
                 s.m3.refresh_after = Instant::now() + Duration::from_secs(5);
             }
         }
+        self.cleanup_subscriptions(&mut s);
         let errors = s
             .watch
             .values()
@@ -411,7 +451,10 @@ impl Registry {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         for (identity, ids) in pending {
-            let mut all = true;
+            let mut unresolved = Vec::new();
+            let mut ids = ids;
+            ids.sort();
+            ids.dedup();
             for id in ids {
                 let Some((_, record)) = s.records.get(&id) else {
                     continue;
@@ -420,7 +463,7 @@ impl Registry {
                 let mut values = next.get("registrations").a().to_vec();
                 let mut matched = false;
                 for r in &mut values {
-                    if ident(r.get("process")) == identity {
+                    if ident(r.get("process")) == identity && r.get("state").s() == "up" {
                         put(r, "state", st("down"));
                         put(r, "down_basis", st("kernel_wait_exact_identity"));
                         matched = true;
@@ -449,16 +492,29 @@ impl Registry {
                 } else {
                     "registration-down"
                 };
-                if self
-                    .commit(&mut s, &id, next, event_kind, &opid, 500)
-                    .is_err()
+                if let Err(code) = self
+                    .m3_seam(&format!("before_down:{id}"))
+                    .and_then(|_| self.commit(&mut s, &id, next, event_kind, &opid, 500))
                 {
-                    all = false;
+                    s.m3.down_error = code;
+                    let reconciled =
+                        self.fresh_head(&mut s, &id, Instant::now() + Duration::from_millis(250));
+                    let completed = reconciled.is_ok()
+                        && s.records.get(&id).is_none_or(|(_, r)| {
+                            !r.get("registrations").a().iter().any(|v| {
+                                ident(v.get("process")) == identity && v.get("state").s() == "up"
+                            })
+                        });
+                    if !completed {
+                        unresolved.push(id);
+                    }
                     s.retry_after = Instant::now() + Duration::from_secs(1);
                 }
             }
-            if all {
+            if unresolved.is_empty() {
                 s.pending_down.remove(&identity);
+            } else {
+                s.pending_down.insert(identity, unresolved);
             }
         }
     }
@@ -567,6 +623,19 @@ impl Registry {
                         }),
                     ),
                     ("reconciliation_error", num(s.m3.last_error)),
+                    (
+                        "pending_down_records",
+                        num(s.pending_down.values().map(Vec::len).sum::<usize>()),
+                    ),
+                    ("last_down_error", num(s.m3.down_error)),
+                    (
+                        "tracked_subscriptions",
+                        num(Self::subscription_health(&s).0),
+                    ),
+                    (
+                        "subscription_cleanup_owed",
+                        num(Self::subscription_health(&s).1),
+                    ),
                 ]),
             );
         }
@@ -586,11 +655,18 @@ impl Registry {
         if id.is_empty() || id.len() > 384 {
             return error(3, "invalid_id");
         }
-        if let Err(code) = self.load(&mut s, id, timeout) {
+        let mut store_epoch = 0;
+        let loaded = if opcode == 5 {
+            self.fresh_head(&mut s, id, started + Duration::from_millis(budget))
+                .map(|epoch| store_epoch = epoch)
+        } else {
+            self.load(&mut s, id, timeout)
+        };
+        if let Err(code) = loaded {
             return error(code, "unavailable_or_incomplete");
         }
         if op == "get" || op == "inspect_host" {
-            let Some((_, record)) = s.records.get(id) else {
+            let Some((kv_version, record)) = s.records.get(id) else {
                 return error(1001, "not_registered");
             };
             if request
@@ -611,6 +687,8 @@ impl Registry {
                 obj(vec![
                     ("record", answer),
                     ("epoch", num(self.epoch)),
+                    ("kv_version", num(kv_version)),
+                    ("store_epoch", num(store_epoch)),
                     ("coverage", st("registered_only")),
                 ]),
             );

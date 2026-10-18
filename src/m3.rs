@@ -20,6 +20,7 @@ struct View {
     bytes: usize,
     up: usize,
     unknown: usize,
+    store_epoch: u64,
 }
 pub(super) struct Views {
     views: HashMap<String, View>,
@@ -27,6 +28,10 @@ pub(super) struct Views {
     pub complete: bool,
     pub last_error: u16,
     pub refresh_after: Instant,
+    pub store_epoch: u64,
+    pub down_error: u16,
+    pub(super) subscriptions: HashMap<[u8; 16], bool>,
+    pub(super) cleanup_after: Instant,
 }
 impl Default for Views {
     fn default() -> Self {
@@ -36,6 +41,10 @@ impl Default for Views {
             complete: false,
             last_error: 0,
             refresh_after: Instant::now(),
+            store_epoch: 0,
+            down_error: 0,
+            subscriptions: HashMap::new(),
+            cleanup_after: Instant::now(),
         }
     }
 }
@@ -99,7 +108,7 @@ fn validate(id: &str, record: &J) -> Result<(), u16> {
     }
     Ok(())
 }
-fn heads(pipe: &str, ns: &str, until: Instant) -> Result<HashMap<String, (u64, J)>, u16> {
+fn heads(pipe: &str, ns: &str, until: Instant) -> Result<(u64, HashMap<String, (u64, J)>), u16> {
     let mut c = connect(pipe, until, false)?;
     let token = c
         .snapshot_open(ns, "registry-rebuild-open", d(until)?)
@@ -155,7 +164,7 @@ fn heads(pipe: &str, ns: &str, until: Instant) -> Result<HashMap<String, (u64, J
     match (result, release) {
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
+        (Ok(v), Ok(())) => Ok((c.negotiated().epoch, v)),
     }
 }
 fn project(mut record: J) -> J {
@@ -174,7 +183,7 @@ fn project(mut record: J) -> J {
 }
 impl Registry {
     pub(super) fn rebuild(&self, s: &mut State, until: Instant) -> Result<(), u16> {
-        let records = heads(&self.kv_pipe, &self.namespace, until)?;
+        let (epoch, records) = heads(&self.kv_pipe, &self.namespace, until)?;
         // No partial scan replaces a previously useful cache or its watchers.
         s.records = records;
         prune(s);
@@ -206,12 +215,102 @@ impl Registry {
             Self::attach(s, &id, p);
         }
         for (identity, ids) in dead {
-            s.pending_down.insert(identity, ids);
+            let pending = s.pending_down.entry(identity).or_default();
+            pending.extend(ids);
+            pending.sort();
+            pending.dedup();
         }
+        s.m3.store_epoch = epoch;
         s.m3.complete = true;
         s.m3.last_error = 0;
         s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
         Ok(())
+    }
+    pub(super) fn fresh_head(&self, s: &mut State, id: &str, until: Instant) -> Result<u64, u16> {
+        let mut c = Client::connect_pipe(
+            Path::new(&self.kv_pipe),
+            Options::new("registry-m3-read", membus::MAX_FRAME),
+            until,
+        )
+        .map_err(kv_code)?;
+        let value = c
+            .get(
+                &self.namespace,
+                &format!("head/{}", key(id)),
+                "registry-current-head",
+                d(until)?,
+            )
+            .map_err(kv_code)?;
+        if let Some(v) = value {
+            if v.bytes.len() > MAX_FRAME - 128 {
+                return Err(1004);
+            }
+            let r =
+                parse(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?).map_err(|_| 1004u16)?;
+            validate(id, &r)?;
+            let retained: usize = s
+                .records
+                .iter()
+                .filter(|(name, _)| name.as_str() != id)
+                .map(|(_, (_, r))| r.encode().len())
+                .sum();
+            if (!s.records.contains_key(id) && s.records.len() >= RECORDS)
+                || retained + v.bytes.len() > 32 * 1024 * 1024
+            {
+                return Err(7);
+            }
+            s.records.insert(id.into(), (v.version, r));
+        } else {
+            s.records.remove(id);
+        }
+        prune(s);
+        Ok(c.negotiated().epoch)
+    }
+    pub(super) fn cleanup_subscriptions(&self, s: &mut State) {
+        if Instant::now() < s.m3.cleanup_after {
+            return;
+        }
+        s.m3.cleanup_after = Instant::now() + Duration::from_secs(5);
+        let owed: Vec<_> =
+            s.m3.subscriptions
+                .iter()
+                .filter(|(_, owed)| **owed)
+                .map(|(t, _)| *t)
+                .collect();
+        if owed.is_empty() {
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(250);
+        let Ok(mut c) = connect(&self.kv_pipe, until, true) else {
+            return;
+        };
+        for token in owed {
+            if u64::from_le_bytes(token[..8].try_into().unwrap()) != c.negotiated().epoch {
+                s.m3.subscriptions.remove(&token);
+                continue;
+            }
+            let Ok(deadline) = d(until) else {
+                break;
+            };
+            if self.m3_seam("before_cancel").is_err() {
+                continue;
+            }
+            match c.unsubscribe(&self.namespace, &token, "registry-cleanup", deadline) {
+                Ok(()) => {
+                    s.m3.subscriptions.remove(&token);
+                }
+                Err(membus::client::Error::Refused(r)) if r.code == 24 => {
+                    s.m3.subscriptions.remove(&token);
+                }
+                _ => {}
+            }
+        }
+    }
+    pub(super) fn subscription_health(s: &State) -> (usize, usize) {
+        (
+            s.m3.subscriptions.len(),
+            s.m3.subscriptions.values().filter(|v| **v).count(),
+        )
     }
     pub(super) fn m3_dispatch(
         &self,
@@ -222,10 +321,21 @@ impl Registry {
     ) -> Result<J, u16> {
         if opcode == 10 || opcode == 11 {
             let mut c = connect(&self.kv_pipe, until, true)?;
+            s.m3.subscriptions.retain(|token, _| {
+                u64::from_le_bytes(token[..8].try_into().unwrap()) == c.negotiated().epoch
+            });
+            if opcode == 10 && s.m3.subscriptions.len() >= 64 {
+                return Err(7);
+            }
             if opcode == 11 {
                 let token = unhex(request.get("subscription").s())?;
+                if let Some(owed) = s.m3.subscriptions.get_mut(&token) {
+                    *owed = true;
+                }
+                self.m3_seam("before_cancel")?;
                 c.unsubscribe(&self.namespace, &token, "registry-unsubscribe", d(until)?)
                     .map_err(kv_code)?;
+                s.m3.subscriptions.remove(&token);
                 return Ok(obj(vec![("coverage", st("registered_only"))]));
             }
             let sub = c
@@ -237,35 +347,57 @@ impl Registry {
                     d(until)?,
                 )
                 .map_err(kv_code)?;
+            s.m3.subscriptions.insert(sub.token, true);
             // This order matters. The caller already owns/listens on the endpoint;
             // notifications between subscribe and this snapshot must be buffered.
-            let snapshot = self.m3_dispatch(s, 8, &obj(vec![("op", st("list"))]), until);
+            let snapshot = self
+                .m3_seam("after_subscribe")
+                .and_then(|_| self.m3_dispatch(s, 8, &obj(vec![("op", st("list"))]), until))
+                .and_then(|snapshot| {
+                    if snapshot.get("store_epoch").n() != Some(c.negotiated().epoch) {
+                        Err(1004)
+                    } else {
+                        Ok(snapshot)
+                    }
+                });
             match snapshot {
-                Ok(snapshot) => Ok(obj(vec![
-                    ("subscription", st(hex(&sub.token))),
-                    ("store_epoch", num(c.negotiated().epoch)),
-                    ("epoch", num(self.epoch)),
-                    ("snapshot_required", J::Bool(true)),
-                    ("snapshot", snapshot),
-                    ("hint_protocol", st("membus.change/1")),
-                    ("namespace", st(&self.namespace)),
-                    ("coverage", st("registered_only")),
-                ])),
+                Ok(snapshot) => {
+                    s.m3.subscriptions.insert(sub.token, false);
+                    Ok(obj(vec![
+                        ("subscription", st(hex(&sub.token))),
+                        ("store_epoch", num(c.negotiated().epoch)),
+                        ("epoch", num(self.epoch)),
+                        ("snapshot_required", J::Bool(true)),
+                        ("snapshot", snapshot),
+                        ("hint_protocol", st("membus.change/1")),
+                        ("namespace", st(&self.namespace)),
+                        ("coverage", st("registered_only")),
+                    ]))
+                }
                 Err(e) => {
                     let cleanup = Instant::now() + Duration::from_millis(250);
-                    let _ = c.unsubscribe(
-                        &self.namespace,
-                        &sub.token,
-                        "registry-subscribe-abort",
-                        d(cleanup)?,
-                    );
+                    if self
+                        .m3_seam("before_cancel")
+                        .and_then(|_| {
+                            c.unsubscribe(
+                                &self.namespace,
+                                &sub.token,
+                                "registry-subscribe-abort",
+                                d(cleanup)?,
+                            )
+                            .map_err(kv_code)
+                        })
+                        .is_ok()
+                    {
+                        s.m3.subscriptions.remove(&sub.token);
+                    }
                     Err(e)
                 }
             }
         } else {
             let mut query = request.clone();
             if let J::Obj(ref mut fields) = query {
-                for k in ["cursor", "deadline_ms"] {
+                for k in ["cursor", "deadline_ms", "op_id"] {
                     fields.remove(k);
                 }
             }
@@ -316,6 +448,7 @@ impl Registry {
                         .map(|(_, r)| r)
                         .collect();
                 }
+                let mut live_tags = None;
                 if !request.get("tag_key").is_null() {
                     let field = match request.get("tag_key") {
                         J::Str(s) => s,
@@ -326,33 +459,32 @@ impl Registry {
                         _ => return Err(3),
                     };
                     parse(bytes).map_err(|_| 3u16)?;
-                    let mut tags: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+                    let mut tags: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                    let mut live = std::collections::HashSet::new();
                     for (i, r) in rows.iter().enumerate() {
                         for v in r.get("registrations").a() {
-                            if let Ok(J::Obj(fields)) = parse(v.get("tags_bytes").s()) {
-                                for name in fields.keys() {
-                                    if let Some(raw) =
-                                        json::member_bytes(v.get("tags_bytes").s(), name)
-                                            .map_err(|_| 1004u16)?
-                                    {
-                                        tags.entry((name.clone(), raw.to_owned()))
-                                            .or_default()
-                                            .push(i);
-                                    }
+                            d(until)?;
+                            if let Some(raw) = json::member_bytes(v.get("tags_bytes").s(), field)
+                                .map_err(|_| 1004u16)?
+                            {
+                                tags.entry(raw.to_owned()).or_default().push(i);
+                                if raw == bytes
+                                    && v.get("state").s() == "up"
+                                    && v.get("process_state").s() == "up"
+                                {
+                                    live.insert(r.get("id").s().to_owned());
                                 }
                             }
                         }
                     }
-                    let indexes = tags
-                        .get(&(field.clone(), bytes.clone()))
-                        .cloned()
-                        .unwrap_or_default();
+                    let indexes = tags.get(bytes).cloned().unwrap_or_default();
                     rows = rows
                         .into_iter()
                         .enumerate()
                         .filter(|(i, _)| indexes.contains(i))
                         .map(|(_, r)| r)
                         .collect();
+                    live_tags = Some(live);
                 } else if !request.get("tag_value_bytes").is_null() {
                     return Err(3);
                 }
@@ -368,7 +500,13 @@ impl Registry {
                 }
                 let up = rows
                     .iter()
-                    .filter(|r| r.get("state").s() == "up" && r.get("process_state").s() == "up")
+                    .filter(|r| {
+                        r.get("state").s() == "up"
+                            && r.get("process_state").s() == "up"
+                            && live_tags
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(r.get("id").s()))
+                    })
                     .count();
                 let unknown = rows
                     .iter()
@@ -387,6 +525,7 @@ impl Registry {
                     View {
                         at: Instant::now(),
                         unix_ms: membus::now_ms(),
+                        store_epoch: s.m3.store_epoch,
                         query: query.clone(),
                         records: rows,
                         bytes,
@@ -438,6 +577,7 @@ impl Registry {
                 ("more", J::Bool(!next.is_null())),
                 ("snapshot_unix_ms", num(view.unix_ms)),
                 ("epoch", num(self.epoch)),
+                ("store_epoch", num(view.store_epoch)),
                 ("coverage", st("registered_only")),
                 ("registered", num(view.records.len())),
                 ("up", num(view.up)),

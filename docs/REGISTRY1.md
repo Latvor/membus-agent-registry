@@ -72,12 +72,19 @@ incomplete scans retain the previous cache and report incomplete. Up contributio
 reattach one exact-identity watcher; proven dead identities enter the existing
 conditional down path. Unknown identity never becomes down. The watcher refreshes
 every60s and retries failed reconstruction after5s.
+Pending deaths are deduplicated and discharged per record. Already completed
+transitions do not create another revision because a sibling publication failed.
+Health separates pending-down count/last error from committed-scan completeness.
+Namespace snapshots also charge retained revision envelopes before these head
+limits apply; effective store snapshot capacity/history policy is a dependency.
 
 Queries retain at most8 pinned views/32MiB for30s, with128 records/page and the
 existing frame bound. Continue with the complete original query and returned
 cursor. Exact tag-value source bytes retain internal whitespace and number
 spelling. Counts are distinct registered IDs; up requires up registration state
-and a fresh exact primary process observation. Unknown is separate. Snapshot
+and a fresh exact primary process observation. Tag-filtered up additionally requires
+an up, verified contribution carrying that exact value; ended sibling tags remain
+visible but cannot supply live membership. Unknown is separate. Snapshot
 time/age and daemon epoch accompany the result. Complete describes the committed
 scan; more marks remaining pages. Machine-wide completeness is always false.
 
@@ -86,14 +93,26 @@ committed head hints before capturing the returned snapshot. Buffer hints during
 that capture, read remaining pages, then reconcile by get. Existing membus.change/1
 frames carry head key and committed KV version without values; get returns the
 registry revision. The Rust reconcile_hint method re-reads rather than applying
-hint contents, and checks subscription/store/daemon epoch. Restart requires fresh
+hint contents, and checks subscription/store/daemon epoch and committed KV version.
+Get/inspect_host perform a fresh validated committed read, refusing malformed or
+unavailable readback rather than falling back to cached metadata. Restart requires fresh
 subscription and snapshot. Callers refresh at most60s apart and unsubscribe when
 done. There is no automatic request pump or continuing host. Socket delivery is
 not receipt, meaningful uptake or native authority.
+Captured store epoch must match the admitted subscription epoch before setup
+succeeds. The daemon reserves bounded tracking for at most64 known subscriptions;
+failed setup retains cancellation ownership, retried every5s with a250ms budget.
+Cancellation, confirmed missing token or epoch change discharge that known work.
+Health reports tracked and cleanup-owed counts. Lost SUBSCRIBE replies before the
+token is known and durable cleanup across daemon loss remain unsupported lifecycle
+conditions. Never retry creation automatically to conceal that uncertainty.
 
 Only the latest caller operation fingerprint survives restart; the in-memory
 retry window is not a persistent multi-operation history. Older heads without
 the fingerprint report incomplete for that repeated ID. Source and owned receiving
+do not qualify downgrade/re-upgrade histories: older binaries can retain a stale
+fingerprint while changing the operation ID. That compatibility case requires its
+owner's correction and discriminating control. Source and owned receiving
 do not establish installed/default adoption. Compatible store release, explicit
 SDK/adopter joins, capacity and caller enrollment/reconciliation remain required.
 

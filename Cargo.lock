@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "membus"
 version = "0.1.0"
-source = "git+https://github.com/nestharus/membus.git?rev=742295331985770c706629e67206902ee5d71d20#742295331985770c706629e67206902ee5d71d20"
+source = "git+https://github.com/nestharus/membus.git?rev=7ba232a8c0dab414f031690c8594487ac4cc6d5f#7ba232a8c0dab414f031690c8594487ac4cc6d5f"
 
 [[package]]
 name = "membus-agent-registry"

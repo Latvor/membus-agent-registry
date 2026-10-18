@@ -110,6 +110,16 @@ impl Client {
         if answer.get("epoch") != subscription.get("epoch") {
             return Err(io::Error::other("registry restarted; reconnect required"));
         }
+        if answer.get("store_epoch") != subscription.get("store_epoch")
+            || answer
+                .get("kv_version")
+                .n()
+                .is_none_or(|v| v < hint.version)
+        {
+            return Err(io::Error::other(
+                "committed hint version/epoch not reconciled",
+            ));
+        }
         Ok(answer)
     }
     pub fn connect(address: &str, timeout_ms: u32) -> io::Result<Self> {

@@ -3,8 +3,11 @@ name = "membus-agent-registry"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+m3-test-hooks = []
+
 [dependencies]
-membus = { git = "https://github.com/nestharus/membus.git", rev = "742295331985770c706629e67206902ee5d71d20" }
+membus = { git = "https://github.com/nestharus/membus.git", rev = "7ba232a8c0dab414f031690c8594487ac4cc6d5f" }
 
 [profile.release]
 panic = "unwind"
