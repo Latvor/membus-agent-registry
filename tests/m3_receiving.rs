@@ -2098,6 +2098,11 @@ fn native_retirement_folds_aggregate_without_forging_primary_lifetime() {
 
 #[test]
 fn replacement_during_launcher_pending_advances_host_generation() {
+    let replacement_tags = "{ \"replacement\" : true, \"opaque\" : [1e0, \"kept\"] }";
+    let expected_replacement_tags = obj(vec![
+        ("replacement", J::Bool(true)),
+        ("opaque", arr(vec![J::Num("1e0".into()), st("kept")])),
+    ]);
     for mode in 0..3 {
         let f = Fixture::new(&format!("replacement-{mode}"), &[]);
         let r = f.registry();
@@ -2171,7 +2176,7 @@ fn replacement_during_launcher_pending_advances_host_generation() {
             "A",
             &np,
             name,
-            "{\"replacement\":true}",
+            replacement_tags,
             if mode == 0 { Some(3) } else { None },
         );
         let committed = bus
@@ -2201,6 +2206,29 @@ fn replacement_during_launcher_pending_advances_host_generation() {
         );
         let contributions = current.get("registrations").a();
         assert_eq!(contributions.len(), 2);
+        let replaced_host = contributions
+            .iter()
+            .find(|v| v.get("kind").s() == "host")
+            .unwrap();
+        assert_eq!(replaced_host.get("registration_id").s(), name);
+        assert_eq!(
+            replaced_host.get("process").get("pid").n(),
+            Some(np.pid as u64)
+        );
+        assert_eq!(
+            replaced_host.get("process").get("creation_filetime").n(),
+            Some(np.created)
+        );
+        assert_eq!(
+            replaced_host.get("tags_bytes").s(),
+            replacement_tags,
+            "committed replacement must preserve exact opaque caller bytes"
+        );
+        assert_eq!(
+            replaced_host.get("tags"),
+            &expected_replacement_tags,
+            "committed replacement parsed tags must match the independent request object"
+        );
         let retained = contributions
             .iter()
             .find(|v| v.get("kind").s() == "launcher")
