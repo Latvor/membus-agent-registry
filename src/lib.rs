@@ -46,6 +46,21 @@ fn pid(j: &J) -> u32 {
 fn ident(j: &J) -> (u32, u64) {
     (pid(j), number(j, "creation_filetime"))
 }
+fn membership_state(contributions: &[J]) -> &'static str {
+    if contributions
+        .iter()
+        .any(|v| v.get("state").s() == "up" && v.get("kind").s() == "host")
+    {
+        "up"
+    } else if contributions
+        .iter()
+        .any(|v| v.get("state").s() == "up" && v.get("kind").s() == "launcher")
+    {
+        "pending"
+    } else {
+        "down"
+    }
+}
 fn error(code: u16, text: &str) -> (u16, J) {
     (code, obj(vec![("error", st(text))]))
 }
@@ -1080,24 +1095,9 @@ impl Registry {
             }
             put(contribution, "state", st("down"));
             put(contribution, "down_basis", st("caller_reported"));
-            let any_up = contributions
-                .iter()
-                .any(|r| r.get("state").s() == "up" && r.get("kind").s() == "host");
-            let pending = contributions
-                .iter()
-                .any(|r| r.get("state").s() == "up" && r.get("kind").s() == "launcher");
+            let next_state = membership_state(&contributions);
             put(&mut record, "registrations", arr(contributions));
-            put(
-                &mut record,
-                "state",
-                st(if any_up {
-                    "up"
-                } else if pending {
-                    "pending"
-                } else {
-                    "down"
-                }),
-            );
+            put(&mut record, "state", st(next_state));
             put(
                 &mut record,
                 "down_basis",

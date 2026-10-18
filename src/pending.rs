@@ -80,11 +80,21 @@ impl Publication {
                 value.put("down_basis", st(basis));
             }
         }
+        record.put("state", st(membership_state(&values)));
         record.put("registrations", arr(values));
         if ident(old.get("process")) == identity {
-            record.put("state", st("down"));
             record.put("process_state", st("down"));
             record.put("down_basis", st(basis));
+        } else if !matches!(
+            record.get("down_basis").s(),
+            "kernel_wait_exact_identity"
+                | "kernel_creation_time_mismatch"
+                | "kernel_process_absent"
+        ) {
+            // Contribution retirement supplies no native proof about the primary.
+            if let J::Obj(ref mut fields) = record {
+                fields.remove("down_basis");
+            }
         }
         let kind = if ident(old.get("process")) == identity && old.get("state").s() != "pending" {
             "agent-down"

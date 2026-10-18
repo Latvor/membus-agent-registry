@@ -1739,6 +1739,16 @@ fn warm_new_operations_validate_current_head_but_replays_keep_history() {
     fresh_end.put("op_id", st("new-warm-down"));
     fresh_end.put("expected_revision", num(2));
     assert_eq!(call(&r, 3, fresh_end.clone()).0, 1004);
+    assert_eq!(
+        call(&r, 2, fresh.clone()).0,
+        1004,
+        "refused new ID must not acquire cached success while head remains invalid"
+    );
+    assert_eq!(
+        call(&r, 3, fresh_end.clone()).0,
+        1004,
+        "refused down ID must still refuse before repair"
+    );
     assert_eq!(health(&r).get("logical_persisted_bytes").n(), charge);
     for (id, old) in [("A", before_a), ("B", before_b)] {
         let now = bus
@@ -1778,8 +1788,12 @@ fn warm_new_operations_validate_current_head_but_replays_keep_history() {
     f.server.take();
     fresh.put("op_id", st("new-unavailable-noop"));
     fresh.put("deadline_ms", num(50));
-    let code = call(&r, 2, fresh).0;
+    let code = call(&r, 2, fresh.clone()).0;
     assert!(matches!(code, 5 | 17 | 1003));
+    assert!(
+        matches!(call(&r, 2, fresh).0, 5 | 17 | 1003),
+        "same refused ID still unavailable, no saved success"
+    );
     assert_eq!(okay(&r, 2, original).get("revision").n(), Some(1));
     assert_eq!(health(&r).get("logical_persisted_bytes").n(), charge);
     println!("new warm registration/already-down no-ops refuse inconsistent committed heads with zero new registry charge and unchanged heads; current valid/no-op/stale-revision/unavailable neighbors distinguished; matching recognized historical replay remains revision1 even when current head is3 or unavailable");
@@ -1850,7 +1864,7 @@ fn warm_eviction_retains_shared_membership_until_native_observation_or_valid_ret
     assert_eq!(
         health(&r).get("pending_down_records").n(),
         Some(1),
-        "A must remain pending before repair despite B's surviving shared handle"
+        "A must remain pending after the shared watcher closes while B settles"
     );
     assert_eq!(health(&r).get("observation_memberships").n(), Some(1));
     assert_eq!(call(&r, 8, req("list")).0, 1004);
@@ -1921,4 +1935,142 @@ fn warm_eviction_retains_shared_membership_until_native_observation_or_valid_ret
     }
     assert_eq!(health(&r).get("watcher_handles").n(), Some(0));
     println!("actual invalid competing readback evicts cache, unrelated point read preserves exact A/B membership on shared live identity; native end creates A pending before repair while B settles; valid head restoration settles A. New generation and validated registration end retire ownership without stale down. Fresh owned-store epoch confirms C/D absence individually; existing test timer helper defers full reconstruction for that point-read neighbor, old state files retained");
+}
+
+#[test]
+fn native_retirement_folds_aggregate_without_forging_primary_lifetime() {
+    for mode in 0..3 {
+        let f = Fixture::new(&format!("aggregate-{mode}"), &[]);
+        let r = f.registry();
+        let mut host = Some(owned_child());
+        let mut launcher = Some(owned_child());
+        let hp = Process::open(host.as_ref().unwrap().0.id(), None).unwrap();
+        let lp = Process::open(launcher.as_ref().unwrap().0.id(), None).unwrap();
+        reg(&r, "A", &hp, "host", "{\"role\":\"host\"}", None);
+        let mut q = req("register_launcher");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(lp.pid)),
+            ("creation_filetime", num(lp.created)),
+            ("registration_id", st("launcher")),
+            ("tags_bytes", st("{\"role\":\"launcher\"}")),
+            ("op_id", st("aggregate-launcher")),
+        ] {
+            q.put(k, v);
+        }
+        assert_eq!(okay(&r, 4, q).get("revision").n(), Some(2));
+        let mut bus = f.bus();
+        let old = bus
+            .get(
+                &f.ns,
+                &format!("head/{}", hex("A")),
+                "aggregate-before",
+                d(),
+            )
+            .unwrap()
+            .unwrap();
+        if mode == 0 {
+            let mut end = req("unregister");
+            for (k, v) in [
+                ("id", st("A")),
+                ("pid", num(hp.pid)),
+                ("creation_filetime", num(hp.created)),
+                ("registration_id", st("host")),
+                ("expected_revision", num(2)),
+                ("op_id", st("withdraw-host")),
+            ] {
+                end.put(k, v);
+            }
+            let answer = okay(&r, 3, end);
+            assert_eq!(answer.get("record").get("state").s(), "pending");
+            assert!(matches!(hp.ended(), Ok(false)));
+            drop(launcher.take());
+            r.m3_test_tick();
+        } else if mode == 1 {
+            drop(host.take());
+            r.m3_test_tick();
+            let answer = get(&r, "A");
+            assert_eq!(
+                answer.get("record").get("state").s(),
+                "pending",
+                "another live launcher retains pending membership after primary native end"
+            );
+            assert_eq!(answer.get("record").get("process_state").s(), "down");
+            assert!(matches!(lp.ended(), Ok(false)));
+            drop(launcher.take());
+            r.m3_test_tick();
+        } else {
+            drop(launcher.take());
+            r.m3_test_tick();
+            let answer = get(&r, "A");
+            assert_eq!(answer.get("record").get("state").s(), "up");
+            assert_eq!(answer.get("record").get("process_state").s(), "up");
+            assert!(matches!(hp.ended(), Ok(false)));
+            drop(host.take());
+            r.m3_test_tick();
+        }
+        let stored = bus
+            .get(
+                &f.ns,
+                &format!("head/{}", hex("A")),
+                "aggregate-committed",
+                d(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(stored.version > old.version);
+        let record =
+            membus_agent_registry::json::parse_record(std::str::from_utf8(&stored.bytes).unwrap())
+                .unwrap();
+        assert_eq!(
+            record.get("state").s(),
+            "down",
+            "all ended contributions must yield committed aggregate down"
+        );
+        assert_eq!(record.get("revision").n(), Some(4));
+        assert!(record
+            .get("registrations")
+            .a()
+            .iter()
+            .all(|v| v.get("state").s() == "down"));
+        let h = record
+            .get("registrations")
+            .a()
+            .iter()
+            .find(|v| v.get("registration_id").s() == "host")
+            .unwrap();
+        let l = record
+            .get("registrations")
+            .a()
+            .iter()
+            .find(|v| v.get("registration_id").s() == "launcher")
+            .unwrap();
+        assert_eq!(l.get("down_basis").s(), "kernel_wait_exact_identity");
+        assert_eq!(record.get("process").get("pid").n(), Some(hp.pid as u64));
+        assert_eq!(
+            record.get("process").get("creation_filetime").n(),
+            Some(hp.created)
+        );
+        let fresh = get(&r, "A");
+        assert_eq!(fresh.get("kv_version").n(), Some(stored.version));
+        if mode == 0 {
+            assert!(matches!(hp.ended(), Ok(false)));
+            assert_eq!(h.get("down_basis").s(), "caller_reported");
+            assert_eq!(record.get("process_state").s(), "up");
+            assert!(record.get("down_basis").is_null());
+            assert_eq!(fresh.get("record").get("process_state").s(), "up");
+            assert_eq!(record.get("event").get("kind").s(), "registration-down");
+        } else {
+            assert_eq!(h.get("down_basis").s(), "kernel_wait_exact_identity");
+            assert_eq!(fresh.get("record").get("process_state").s(), "down");
+        }
+        assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+        let mut down = req("list");
+        down.put("state", st("down"));
+        assert_eq!(okay(&r, 8, down).get("records").a()[0].get("id").s(), "A");
+        let mut pending = req("list");
+        pending.put("state", st("pending"));
+        assert_eq!(okay(&r, 8, pending).get("registered").n(), Some(0));
+    }
+    println!("actual H withdrawal then distinct L native end commits aggregate down while H stays alive; primary native end with live launcher stays pending until launcher ends; launcher-end/live-host stays up. Actual OS head/version, per-contribution bases, primary metadata, freshGET/down-vs-pending queries and settled responsibility checked; no historical head rewrite or stricter import rule");
 }

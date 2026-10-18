@@ -67,6 +67,14 @@ registration can be replaced by another native identity with a new generation.
 Launcher registration is pending; host registration joins without losing either
 tag map. Ending a launcher preserves a live host. Parent identity remains unknown
 unless a caller describes a relationship in its own tags.
+Caller withdrawal and native contribution retirement use the same aggregate
+rule: an up host yields up, otherwise an up launcher yields pending, otherwise
+down. Native proof affects primary process-state/basis only for that exact
+identity; ending another contribution does not make a still-live primary dead.
+Already committed stale-aggregate heads are not rewritten or given a stricter
+import rule. Reads/no-ops can continue to expose their persisted state, including
+pending with all contributions down. Historical-population qualification or
+repair remains separate from this producer correction and installed adoption.
 
 Read/write path: point read head/<hex-id> from membus kv/1; mutations first prepare
 immutable revision/<hex-id>/<revision>/<content-hash> then conditionally publish the head at OS
