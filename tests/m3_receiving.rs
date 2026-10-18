@@ -2190,6 +2190,10 @@ fn replacement_during_launcher_pending_advances_host_generation() {
         .unwrap();
         assert_eq!(current.get("generation").n(),Some(2),"replacement must supersede the ended host even when a launcher keeps aggregate pending");
         assert_eq!(current.get("revision").n(), Some(4));
+        assert!(
+            current.get("down_basis").is_null(),
+            "replacement must retire the old primary proof in committed bytes"
+        );
         assert_eq!(current.get("process").get("pid").n(), Some(np.pid as u64));
         assert_eq!(
             current.get("process").get("creation_filetime").n(),
@@ -2206,6 +2210,7 @@ fn replacement_during_launcher_pending_advances_host_generation() {
             Some(lp.created)
         );
         assert_eq!(retained.get("tags_bytes").s(), "{\"launcher\":true}");
+        assert_eq!(retained.get("registration_id").s(), "launcher");
         assert_eq!(
             contributions
                 .iter()
@@ -2275,4 +2280,82 @@ fn replacement_during_launcher_pending_advances_host_generation() {
     r.m3_test_tick();
     assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
     println!("actual native host death with live launcher: current-revision, no-revision same-ID and new-ID replacements commit generation2/exact H2/retained L; L death does not down H2, H2 death settles. Live/stale conflicts and true initial launcher-only generation1 join checked through shared SDK committed heads");
+}
+
+#[test]
+fn noop_launcher_reply_preserves_committed_primary_proof_without_publication() {
+    let f = Fixture::new("noop-proof", &[]);
+    let r = f.registry();
+    let host = owned_child();
+    let launcher = owned_child();
+    let hp = Process::open(host.0.id(), None).unwrap();
+    let lp = Process::open(launcher.0.id(), None).unwrap();
+    reg(&r, "A", &hp, "host", "{}", None);
+    let mut q = req("register_launcher");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(lp.pid)),
+        ("creation_filetime", num(lp.created)),
+        ("registration_id", st("launcher")),
+        ("tags_bytes", st("{ \"opaque\": [1, 2] }")),
+        ("op_id", st("noop-launcher-initial")),
+    ] {
+        q.put(k, v);
+    }
+    okay(&r, 4, q.clone());
+    drop(host);
+    r.m3_test_tick();
+    let mut bus = f.bus();
+    let key = format!("head/{}", hex("A"));
+    let before = bus.get(&f.ns, &key, "noop-before", d()).unwrap().unwrap();
+    let committed = json_record(&before.bytes);
+    assert_eq!(committed.get("revision").n(), Some(3));
+    assert_eq!(committed.get("state").s(), "pending");
+    assert_eq!(
+        committed.get("down_basis").s(),
+        "kernel_wait_exact_identity"
+    );
+    assert_eq!(committed.get("process_state").s(), "down");
+    let inventory = |bus: &mut Client<Pipe>| {
+        let token = bus
+            .snapshot_open(&f.ns, "noop-inventory-open", d())
+            .unwrap();
+        let page = bus
+            .scan_prefix(&f.ns, "", &token, &[], 128, 65536, "noop-inventory", d())
+            .unwrap();
+        assert!(page.done);
+        bus.snapshot_release(&f.ns, &token, "noop-inventory-release", d())
+            .unwrap();
+        page.items
+            .into_iter()
+            .map(|(key, v)| (key, v.version, v.bytes))
+            .collect::<Vec<_>>()
+    };
+    let initial_inventory = inventory(&mut bus);
+    q.put("op_id", st("noop-launcher-new-operation"));
+    let response = okay(&r, 4, q.clone());
+    assert_eq!(
+        response.get("record"),
+        &committed,
+        "no-op reply must retain the committed primary proof"
+    );
+    assert_eq!(response.get("revision").n(), Some(3));
+    assert_eq!(response.get("achieved_ack").s(), "os");
+    let replay = okay(&r, 4, q);
+    assert_eq!(replay, response);
+    assert_eq!(get(&r, "A").get("record"), &committed);
+    let after = bus.get(&f.ns, &key, "noop-after", d()).unwrap().unwrap();
+    assert_eq!(after.version, before.version);
+    assert_eq!(after.bytes, before.bytes);
+    assert_eq!(
+        inventory(&mut bus),
+        initial_inventory,
+        "no new head or envelope publication"
+    );
+    println!("new-op no-op, replay and fresh GET equal raw committed revision3 with primary death proof; exact backing version/bytes and whole namespace inventory unchanged");
+    drop(launcher);
+}
+
+fn json_record(bytes: &[u8]) -> J {
+    membus_agent_registry::json::parse_record(std::str::from_utf8(bytes).unwrap()).unwrap()
 }

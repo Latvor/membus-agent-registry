@@ -11,10 +11,12 @@ use std::{
 pub struct Kv {
     client: Client<Pipe>,
 }
-// A record stays at most MAX_FRAME - 128 bytes. Conditional KV publication
+// A conservative older record bound is MAX_FRAME - 128; M3 representation
+// admission is stricter. Conditional KV publication
 // additionally carries a 46-byte fixed body and three identifiers of at most
 // membus::MAX_ID bytes: 262016 + 46 + 3*1024 = 265134, below this finite offer.
-// This does not change registry/1 ingress or record admission.
+// This encoding-sufficiency bound is not evidence of an admitted old-frame
+// overflow. It does not change registry/1 ingress or record admission.
 const KV_FRAME: usize = 512 * 1024;
 fn deadline(timeout: u32) -> Deadline {
     Deadline {

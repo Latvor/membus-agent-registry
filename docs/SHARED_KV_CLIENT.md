@@ -7,14 +7,17 @@ IDs, UTC/monotonic deadline construction and OS conditional publication. It
 contains no KV frame encoder, response parser or native connection code.
 The former private `src/kv.rs` implementation is deleted.
 
-Registry/1 ingress remains 256KiB and encoded records remain bounded by
-256KiB minus 128 bytes. A complete conditional KV frame also carries 46 fixed
-bytes plus operation ID, namespace and key (each at most 1,024 bytes). The worst
-otherwise admitted body is therefore 265,134 bytes, below the separate 512KiB
-backend offer. This accommodates long generated death-operation IDs without
-raising record/service admission. The offer also bounds incoming KV replies;
-the shared client enforces the actual negotiated value before sending.
-
+Registry/1 ingress remains 256KiB. M3 admission additionally widens the actual
+record for later diagnostics and promised response wrappers, requiring the
+widened record to fit 260,096 bytes; raw tags, parsed tags and the latest request
+fingerprint all count. The older 262,016-byte record bound yields a conservative
+complete conditional-frame bound of 265,134 bytes (46 fixed bytes and three
+identifiers of at most 1,024 bytes). The 512KiB backend offer is sufficient for
+that looser bound; this arithmetic does not prove that current M3 admits its
+largest body or needs more than the old 256KiB offer. Receiving measures complete
+requests for an actually admitted history using the shared SDK encoder and
+reports whether that history exceeds the old offer. Admission and representation
+are unchanged.
 Registry's immutable revision envelope and conditional head publication retain
 their original stable `<caller-id>:envelope` and `<caller-id>:head` identities.
 Each CAS calls the shared client once, with OS ack and explicit expected version.
@@ -44,10 +47,10 @@ pipe encounter forwards real resident traffic, captures exact mutation IDs,
 and corrupts only the committed head reply's request association. It observes
 registry-owned fresh HELLO/GET-only recovery with available and unavailable
 readback, without resending mutations. The unavailable case retains uncertainty;
-it does not repair deferred pending-down ownership/restart behavior.
+it does not establish durable owner-loss recovery or operating acceptance.
 These fixtures do not acquire the production registry singleton, expose
-a daemon endpoint or install hooks. M3 reconstruction and broad adoption remain
-separate work. Existing Python registry/client/acceptance files remain unchanged.
+a daemon endpoint or install hooks. M3 source implements reconstruction and pending publication ownership; broader
+qualification and installed/default adoption remain separate duties. Existing Python registry/client/acceptance files remain unchanged.
 
 For native qualification, set `MEMBUS_TEST_RESIDENT` to a source-bound membus
 executable and `MEMBUS_CLIENT_TEST_ROOT` to an owned scratch directory. Run

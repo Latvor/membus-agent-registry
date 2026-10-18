@@ -1170,9 +1170,12 @@ impl Registry {
                     && old.get("socket") == &socket
                     && old.get("codec_id") == request.get("codec_id")
                 {
+                    // Equality promises the validated committed revision, not the
+                    // tentative metadata prepared for a possible publication.
+                    let committed = prior.as_ref().expect("existing contribution");
                     let answer = obj(vec![
-                        ("record", record.clone()),
-                        ("revision", num(number(&record, "revision"))),
+                        ("record", committed.clone()),
+                        ("revision", num(number(committed, "revision"))),
                         ("achieved_ack", st("os")),
                     ]);
                     if let Some(p) = process {

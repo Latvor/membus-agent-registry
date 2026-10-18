@@ -8,7 +8,7 @@ use std::{
     os::windows::{fs::OpenOptionsExt, io::FromRawHandle},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,11 +20,14 @@ pub struct Seen {
     pub opcode: u8,
     pub operation_id: String,
     pub key: String,
+    pub after_poison: bool,
 }
 pub struct HeadFault {
     address: String,
     cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Vec<Seen>>>,
+    worker: Option<JoinHandle<()>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    poisoned: Arc<AtomicBool>,
 }
 fn peer(address: &str) -> io::Result<Pipe> {
     let until = Instant::now() + Duration::from_secs(3);
@@ -61,7 +64,7 @@ fn listener(address: &str, first: bool) -> Pipe {
             wide.as_ptr(),
             3 | 0x40000000 | if first { 0x80000 } else { 0 },
             8,
-            1,
+            255,
             65536,
             65536,
             1000,
@@ -80,15 +83,17 @@ impl HeadFault {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let path = address.clone();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let observations = seen.clone();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let faulted = poisoned.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let mut seen = vec![];
-            let mut poisoned = false;
-            // load, normal register, unregister with lost association, fresh GET.
-            for connection in 0..4 {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
+            let mut handlers = vec![];
+            let mut connection = 0;
+            // Accept until the actual operation returns. Concurrent transparent
+            // handlers permit reconstruction and foreground connections to coexist.
+            loop {
                 let mut front = listener(&path, connection == 0);
                 if connection == 0 {
                     ready_tx.send(()).unwrap();
@@ -97,67 +102,99 @@ impl HeadFault {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                let mut back = peer(&resident).unwrap();
-                while let Ok(request) = membus::read_frame_limit(&mut front, 512 * 1024) {
-                    let opcode = request[4];
-                    let mut operation_id = String::new();
-                    let mut key = String::new();
-                    if opcode == GET || opcode == CONDITIONAL_PUT {
-                        let mut fields = Cursor::new(&request[13..]);
-                        fields.u64().unwrap();
-                        operation_id = fields.text().unwrap();
-                        fields.text().unwrap(); // namespace
-                        key = fields.text().unwrap();
+                let target = resident.clone();
+                let trace = observations.clone();
+                let poison = faulted.clone();
+                let stopped = stop.clone();
+                let current = connection;
+                handlers.push(thread::spawn(move || {
+                    let mut back = peer(&target).unwrap();
+                    while !stopped.load(Ordering::Acquire) {
+                        let Ok(request) = membus::read_frame_limit(&mut front, 512 * 1024) else {
+                            break;
+                        };
+                        let opcode = request[4];
+                        let mut operation_id = String::new();
+                        let mut key = String::new();
+                        if opcode == GET || opcode == CONDITIONAL_PUT {
+                            let mut fields = Cursor::new(&request[13..]);
+                            fields.u64().unwrap();
+                            operation_id = fields.text().unwrap();
+                            fields.text().unwrap(); // namespace
+                            key = fields.text().unwrap();
+                        }
+                        let after_poison = poison.load(Ordering::Acquire);
+                        trace.lock().unwrap().push(Seen {
+                            connection: current,
+                            opcode,
+                            operation_id: operation_id.clone(),
+                            key: key.clone(),
+                            after_poison,
+                        });
+                        if after_poison && opcode == GET && !readback_available {
+                            // All post-fault head readbacks are unavailable in this
+                            // encounter; no scheduling-dependent connection index.
+                            break;
+                        }
+                        if pass(&mut back, &request).is_err() {
+                            break;
+                        }
+                        let Ok(mut response) = membus::read_frame_limit(&mut back, 512 * 1024)
+                        else {
+                            break;
+                        };
+                        if opcode == CONDITIONAL_PUT && operation_id == "fault-unregister:head" {
+                            assert_eq!(u16::from_le_bytes(response[13..15].try_into().unwrap()), 0);
+                            assert!(key.starts_with("head/"));
+                            assert!(
+                                !poison.swap(true, Ordering::AcqRel),
+                                "head mutation must never be resent"
+                            );
+                            // Actual resident success precedes corruption of this
+                            // one reply. Recovery traffic can now be identified.
+                            response[5] ^= 1;
+                            pass(&mut front, &response).unwrap();
+                            break;
+                        }
+                        if pass(&mut front, &response).is_err() {
+                            break;
+                        }
                     }
-                    seen.push(Seen {
-                        connection,
-                        opcode,
-                        operation_id: operation_id.clone(),
-                        key: key.clone(),
-                    });
-                    if poisoned && opcode == GET && !readback_available {
-                        // Observe the fresh GET, then make its readback unavailable.
-                        break;
-                    }
-                    pass(&mut back, &request).unwrap();
-                    let mut response = membus::read_frame_limit(&mut back, 512 * 1024).unwrap();
-                    if opcode == CONDITIONAL_PUT && operation_id == "fault-unregister:head" {
-                        assert!(!poisoned, "head mutation must never be resent");
-                        assert_eq!(u16::from_le_bytes(response[13..15].try_into().unwrap()), 0);
-                        assert!(key.starts_with("head/"));
-                        // Actual resident success has arrived; break only reply association.
-                        response[5] ^= 1;
-                        pass(&mut front, &response).unwrap();
-                        poisoned = true;
-                        break;
-                    }
-                    pass(&mut front, &response).unwrap();
-                    if poisoned && opcode == GET {
-                        break;
-                    }
-                }
+                }));
+                connection += 1;
             }
-            assert!(poisoned || stop.load(Ordering::Acquire));
-            seen
+            for handler in handlers {
+                handler.join().unwrap();
+            }
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         Self {
             address,
             cancel,
             worker: Some(worker),
+            seen,
+            poisoned,
+        }
+    }
+    fn settle(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancel.store(true, Ordering::Release);
+            // Wake only this fixture's accept, then directly join every handler.
+            let _ = peer(&self.address);
+            worker.join().unwrap();
         }
     }
     pub fn finish(mut self) -> Vec<Seen> {
-        self.worker.take().unwrap().join().unwrap()
+        self.settle();
+        assert!(
+            self.poisoned.load(Ordering::Acquire),
+            "selected actual resident success was not corrupted"
+        );
+        std::mem::take(&mut *self.seen.lock().unwrap())
     }
 }
 impl Drop for HeadFault {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.cancel.store(true, Ordering::Release);
-            // Wake only this fixture's pending accept before joining its thread.
-            let _ = peer(&self.address);
-            let _ = worker.join();
-        }
+        self.settle();
     }
 }
