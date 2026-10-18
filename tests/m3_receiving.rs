@@ -1989,6 +1989,25 @@ fn native_retirement_folds_aggregate_without_forging_primary_lifetime() {
         } else if mode == 1 {
             drop(host.take());
             r.m3_test_tick();
+            let committed = bus
+                .get(
+                    &f.ns,
+                    &format!("head/{}", hex("A")),
+                    "primary-proof-before",
+                    d(),
+                )
+                .unwrap()
+                .unwrap();
+            let proved = membus_agent_registry::json::parse_record(
+                std::str::from_utf8(&committed.bytes).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(proved.get("down_basis").s(), "kernel_wait_exact_identity");
+            assert_eq!(proved.get("process_state").s(), "down");
+            assert_eq!(
+                proved.get("process").get("creation_filetime").n(),
+                Some(hp.created)
+            );
             let answer = get(&r, "A");
             assert_eq!(
                 answer.get("record").get("state").s(),
@@ -2062,6 +2081,8 @@ fn native_retirement_folds_aggregate_without_forging_primary_lifetime() {
             assert_eq!(record.get("event").get("kind").s(), "registration-down");
         } else {
             assert_eq!(h.get("down_basis").s(), "kernel_wait_exact_identity");
+            assert_eq!(record.get("down_basis").s(), "kernel_wait_exact_identity");
+            assert_eq!(record.get("process_state").s(), "down");
             assert_eq!(fresh.get("record").get("process_state").s(), "down");
         }
         assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
@@ -2073,4 +2094,185 @@ fn native_retirement_folds_aggregate_without_forging_primary_lifetime() {
         assert_eq!(okay(&r, 8, pending).get("registered").n(), Some(0));
     }
     println!("actual H withdrawal then distinct L native end commits aggregate down while H stays alive; primary native end with live launcher stays pending until launcher ends; launcher-end/live-host stays up. Actual OS head/version, per-contribution bases, primary metadata, freshGET/down-vs-pending queries and settled responsibility checked; no historical head rewrite or stricter import rule");
+}
+
+#[test]
+fn replacement_during_launcher_pending_advances_host_generation() {
+    for mode in 0..3 {
+        let f = Fixture::new(&format!("replacement-{mode}"), &[]);
+        let r = f.registry();
+        let host = owned_child();
+        let launcher = owned_child();
+        let next = owned_child();
+        let hp = Process::open(host.0.id(), None).unwrap();
+        let lp = Process::open(launcher.0.id(), None).unwrap();
+        let np = Process::open(next.0.id(), None).unwrap();
+        reg(&r, "A", &hp, "host", "{}", None);
+        let mut l = req("register_launcher");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(lp.pid)),
+            ("creation_filetime", num(lp.created)),
+            ("registration_id", st("launcher")),
+            ("tags_bytes", st("{\"launcher\":true}")),
+            ("op_id", st("replacement-launcher")),
+        ] {
+            l.put(k, v);
+        }
+        okay(&r, 4, l);
+        // A physically live former host remains protected even with a current revision.
+        let mut replace = req("register");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(np.pid)),
+            ("creation_filetime", num(np.created)),
+            ("registration_id", st("host")),
+            ("tags_bytes", st("{\"replacement\":true}")),
+            ("expected_revision", num(2)),
+            ("op_id", st("live-host-conflict")),
+        ] {
+            replace.put(k, v);
+        }
+        assert_eq!(call(&r, 2, replace).0, 12);
+        drop(host);
+        r.m3_test_tick();
+        let mut bus = f.bus();
+        let before = bus
+            .get(
+                &f.ns,
+                &format!("head/{}", hex("A")),
+                "replacement-before",
+                d(),
+            )
+            .unwrap()
+            .unwrap();
+        let old =
+            membus_agent_registry::json::parse_record(std::str::from_utf8(&before.bytes).unwrap())
+                .unwrap();
+        assert_eq!(old.get("state").s(), "pending");
+        assert_eq!(old.get("revision").n(), Some(3));
+        assert_eq!(old.get("generation").n(), Some(1));
+        assert!(matches!(lp.ended(), Ok(false)));
+        let mut stale = req("register");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(np.pid)),
+            ("creation_filetime", num(np.created)),
+            ("registration_id", st("host")),
+            ("expected_revision", num(2)),
+            ("op_id", st("stale-replacement")),
+        ] {
+            stale.put(k, v);
+        }
+        assert_eq!(call(&r, 2, stale).0, 12);
+        let name = if mode == 2 { "new-host" } else { "host" };
+        let answer = reg(
+            &r,
+            "A",
+            &np,
+            name,
+            "{\"replacement\":true}",
+            if mode == 0 { Some(3) } else { None },
+        );
+        let committed = bus
+            .get(
+                &f.ns,
+                &format!("head/{}", hex("A")),
+                "replacement-committed",
+                d(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(committed.version > before.version);
+        let current = membus_agent_registry::json::parse_record(
+            std::str::from_utf8(&committed.bytes).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(current.get("generation").n(),Some(2),"replacement must supersede the ended host even when a launcher keeps aggregate pending");
+        assert_eq!(current.get("revision").n(), Some(4));
+        assert_eq!(current.get("process").get("pid").n(), Some(np.pid as u64));
+        assert_eq!(
+            current.get("process").get("creation_filetime").n(),
+            Some(np.created)
+        );
+        let contributions = current.get("registrations").a();
+        assert_eq!(contributions.len(), 2);
+        let retained = contributions
+            .iter()
+            .find(|v| v.get("kind").s() == "launcher")
+            .unwrap();
+        assert_eq!(
+            retained.get("process").get("creation_filetime").n(),
+            Some(lp.created)
+        );
+        assert_eq!(retained.get("tags_bytes").s(), "{\"launcher\":true}");
+        assert_eq!(
+            contributions
+                .iter()
+                .filter(|v| v.get("kind").s() == "host")
+                .count(),
+            1
+        );
+        assert_eq!(answer.get("record"), &current);
+        assert_eq!(get(&r, "A").get("record"), &current);
+        drop(launcher);
+        r.m3_test_tick();
+        assert_eq!(get(&r, "A").get("record").get("state").s(), "up");
+        assert_eq!(
+            get(&r, "A")
+                .get("record")
+                .get("process")
+                .get("creation_filetime")
+                .n(),
+            Some(np.created)
+        );
+        drop(next);
+        r.m3_test_tick();
+        let final_head = bus
+            .get(
+                &f.ns,
+                &format!("head/{}", hex("A")),
+                "replacement-final",
+                d(),
+            )
+            .unwrap()
+            .unwrap();
+        let ended = membus_agent_registry::json::parse_record(
+            std::str::from_utf8(&final_head.bytes).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ended.get("generation").n(), Some(2));
+        assert_eq!(ended.get("state").s(), "down");
+        assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    }
+    // A genuine first host join supersedes no host generation, even on another identity.
+    let f = Fixture::new("initial-launcher-join", &[]);
+    let r = f.registry();
+    let launcher = owned_child();
+    let host = owned_child();
+    let lp = Process::open(launcher.0.id(), None).unwrap();
+    let hp = Process::open(host.0.id(), None).unwrap();
+    let mut q = req("register_launcher");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(lp.pid)),
+        ("creation_filetime", num(lp.created)),
+        ("registration_id", st("launcher")),
+        ("op_id", st("initial-launcher")),
+    ] {
+        q.put(k, v);
+    }
+    okay(&r, 4, q);
+    assert_eq!(
+        reg(&r, "A", &hp, "host", "{}", None)
+            .get("record")
+            .get("generation")
+            .n(),
+        Some(1)
+    );
+    drop(launcher);
+    drop(host);
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    println!("actual native host death with live launcher: current-revision, no-revision same-ID and new-ID replacements commit generation2/exact H2/retained L; L death does not down H2, H2 death settles. Live/stale conflicts and true initial launcher-only generation1 join checked through shared SDK committed heads");
 }

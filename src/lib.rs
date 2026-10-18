@@ -1123,15 +1123,23 @@ impl Registry {
             if prior.is_none() && s.records.len() >= 2000 {
                 return error(7, "capacity");
             }
-            if op == "register"
-                && old_identity.0 != 0
-                && old_identity != identity
-                && record.get("state").s() != "pending"
-            {
-                if physical(old_identity) != "down" {
+            let former_hosts: std::collections::BTreeSet<_> = record
+                .get("registrations")
+                .a()
+                .iter()
+                .filter(|v| v.get("kind").s() == "host")
+                .map(|v| ident(v.get("process")))
+                .filter(|v| *v != identity)
+                .collect();
+            // Launcher-backed pending membership can still contain an ended host.
+            // A first host join has no former host identity to supersede.
+            if op == "register" && !former_hosts.is_empty() {
+                if former_hosts.iter().any(|v| physical(*v) != "down") {
                     return error(12, "live_or_unknown_host_conflict");
                 }
-                let next_generation = number(&record, "generation") + 1;
+                let Some(next_generation) = number(&record, "generation").checked_add(1) else {
+                    return error(7, "generation_capacity");
+                };
                 put(&mut record, "generation", num(next_generation));
                 let retained = record
                     .get("registrations")
