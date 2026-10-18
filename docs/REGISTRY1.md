@@ -22,6 +22,14 @@ CLI: `serve pipe ADDRESS --membus-pipe PIPE NAMESPACE`; `register ID PID [SOCKET
 `unregister ID` uses REGISTRY_CALLER_PID when explicit PID is absent. Native hooks
 are caller-owned adapters that pass their native host identity, not the hook PID.
 The Rust library exports Client and the Python library exports Client/Refusal.
+The wire and generic Rust/Python calls use `caller` when registration_id is
+omitted, for both host and launcher. The CLI supplies `launcher` for an omitted
+launcher ID; an omitted host ID still uses `caller`. Thus omitted-ID CLI calls
+join separate contributions while generic calls address one contribution.
+Use explicit distinct IDs (for example `launcher` and `runtime`) to express a
+portable join. Reusing one ID for a kind change replaces that contribution and
+requires its current expected_revision. These existing adapter defaults do not
+qualify compatibility for installed callers relying on omission.
 
 Wire version membus.registry/1: little-endian u32 body length, u16 major1/minor0,
 u8 opcode, u64 request id, UTF-8 JSON object; replies use opcode|128, same id and

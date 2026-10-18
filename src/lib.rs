@@ -250,6 +250,15 @@ impl Registry {
         s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
     }
     #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_cached_revision(&self, id: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .get(id)
+            .map(|(_, record)| number(record, "revision"))
+    }
+    #[cfg(feature = "m3-test-hooks")]
     pub fn m3_test_attempts(&self) -> Vec<J> {
         self.state
             .lock()
@@ -445,6 +454,7 @@ impl Registry {
         }
         s.logical_bytes += bytes.len() as u64;
         let old = s.records.get(id).map(|(v, _)| *v).unwrap_or(0);
+        self.m3_seam("before_caller_head")?;
         let publication = kv.cas(
             &self.namespace,
             &format!("head/{}", key(id)),

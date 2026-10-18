@@ -217,8 +217,12 @@ pub(super) fn validate(id: &str, record: &J) -> Result<(), u16> {
             || number(r.get("process"), "pid") > u32::MAX as u64
             || number(r.get("process"), "creation_filetime") == 0
             || r.get("tags_bytes").s().len() > MAX_TAGS
-            || !matches!(parse(r.get("tags_bytes").s()), Ok(J::Obj(_)))
+            || !matches!(r.get("tags"), J::Obj(_))
         {
+            return Err(1004);
+        }
+        let parsed = parse(r.get("tags_bytes").s()).map_err(|_| 1004u16)?;
+        if &parsed != r.get("tags") {
             return Err(1004);
         }
     }

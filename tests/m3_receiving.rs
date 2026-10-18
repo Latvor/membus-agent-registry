@@ -246,7 +246,7 @@ fn ids(page: &J) -> Vec<String> {
         .map(|r| r.get("id").s().to_owned())
         .collect()
 }
-fn assert_tags(record: &J, registration: &str, tags: &str) {
+fn assert_tags(record: &J, registration: &str, tags: &str, expected: &J) {
     let entry = record
         .get("registrations")
         .a()
@@ -254,7 +254,7 @@ fn assert_tags(record: &J, registration: &str, tags: &str) {
         .find(|v| v.get("registration_id").s() == registration)
         .unwrap();
     assert_eq!(entry.get("tags_bytes").s(), tags);
-    assert_eq!(entry.get("tags"), &parse(tags).unwrap());
+    assert_eq!(entry.get("tags"), expected);
 }
 fn stop_registry(r: Arc<Registry>) {
     let weak = Arc::downgrade(&r);
@@ -634,14 +634,24 @@ fn actual_cli_and_hint_helper_use_committed_head_and_pinned_pages() {
     let old = receive(&mut listener);
     let answer = client.reconcile_hint(&sub, &old).unwrap();
     assert_eq!(answer.get("record").get("revision").n(), Some(2));
-    assert_tags(answer.get("record"), "host", "{\"new\":2}");
+    assert_tags(
+        answer.get("record"),
+        "host",
+        "{\"new\":2}",
+        &obj(vec![("new", num(2))]),
+    );
     assert_eq!(answer.get("kv_version").n(), Some(old.version));
     reg(&other, "A", &me, "host", "{\"new\":3}", Some(2));
     let new = receive(&mut listener);
     for hint in [&new, &old] {
         let answer = client.reconcile_hint(&sub, hint).unwrap();
         assert_eq!(answer.get("record").get("revision").n(), Some(3));
-        assert_tags(answer.get("record"), "host", "{\"new\":3}");
+        assert_tags(
+            answer.get("record"),
+            "host",
+            "{\"new\":3}",
+            &obj(vec![("new", num(3))]),
+        );
         assert_eq!(answer.get("kv_version").n(), Some(new.version));
     }
     for kind in 0..4 {
@@ -913,6 +923,11 @@ fn accepted_depth_and_representation_cross_real_reply_wrappers() {
     });
     let mut client = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
     let tags = format!("{{\"n\":{}0{}}}", "[".repeat(63), "]".repeat(63));
+    let mut value = num(0);
+    for _ in 0..63 {
+        value = arr(vec![value]);
+    }
+    let expected = obj(vec![("n", value)]);
     assert!(parse(&tags).is_ok());
     let mut q = req("register");
     for (k, v) in [
@@ -927,19 +942,24 @@ fn accepted_depth_and_representation_cross_real_reply_wrappers() {
     }
     let registered = client.exchange(2, &q).unwrap();
     assert_eq!(registered.get("revision").n(), Some(1));
-    assert_tags(registered.get("record"), "host", &tags);
+    assert_tags(registered.get("record"), "host", &tags, &expected);
     let mut q = req("get");
     q.put("id", st("deep"));
     let answer = client.exchange(5, &q).unwrap();
     assert_eq!(answer.get("record").get("revision").n(), Some(1));
-    assert_tags(answer.get("record"), "host", &tags);
+    assert_tags(answer.get("record"), "host", &tags, &expected);
     let answer = client.exchange(8, &req("list")).unwrap();
     assert_eq!(answer.get("registered").n(), Some(1));
-    assert_tags(&answer.get("records").a()[0], "host", &tags);
+    assert_tags(&answer.get("records").a()[0], "host", &tags, &expected);
     let endpoint = format!(r"\\.\pipe\m3-depth-sink-{}", std::process::id());
     let _sink = sink(&endpoint);
     let sub = client.subscribe(&endpoint).unwrap();
-    assert_tags(&sub.get("snapshot").get("records").a()[0], "host", &tags);
+    assert_tags(
+        &sub.get("snapshot").get("records").a()[0],
+        "host",
+        &tags,
+        &expected,
+    );
     assert_eq!(
         sub.get("snapshot").get("records").a()[0].get("id").s(),
         "deep"
@@ -1126,13 +1146,15 @@ fn imported_heads_validate_before_all_mutation_success_paths() {
     let mut f = Fixture::new("import-validation", &[]);
     let r = f.registry();
     let me = Process::open(std::process::id(), None).unwrap();
-    let valid = reg(&r, "A", &me, "host", "{}", None).get("record").clone();
+    let valid = reg(&r, "A", &me, "host", "{\"cohort\":\"A\"}", None)
+        .get("record")
+        .clone();
     let mut original = parse(valid.get("last_request_fingerprint").s()).unwrap();
     original.put("op_id", valid.get("last_op_id").clone());
     original.put("deadline_ms", num(5000));
     stop_registry(r);
     let mut bus = f.bus();
-    for variant in 0..4 {
+    for variant in 0..7 {
         let mut invalid = valid.clone();
         match variant {
             0 => invalid.put("id", st("wrong")),
@@ -1142,10 +1164,23 @@ fn imported_heads_validate_before_all_mutation_success_paths() {
                 entries[0].put("kind", st("invalid"));
                 invalid.put("registrations", arr(entries));
             }
-            _ => invalid.put(
+            3 => invalid.put(
                 "extra",
                 st("x".repeat(membus_agent_registry::MAX_FRAME - 2048)),
             ),
+            _ => {
+                let mut entries = invalid.get("registrations").a().to_vec();
+                match variant {
+                    4 => entries[0].put("tags", obj(vec![("cohort", st("B"))])),
+                    5 => {
+                        if let J::Obj(ref mut fields) = entries[0] {
+                            fields.remove("tags");
+                        }
+                    }
+                    _ => entries[0].put("tags", st("wrong-type")),
+                };
+                invalid.put("registrations", arr(entries));
+            }
         };
         replace(&mut bus, &f.ns, "A", invalid.encode().into_bytes());
         let before = bus
@@ -1158,6 +1193,10 @@ fn imported_heads_validate_before_all_mutation_success_paths() {
             1004,
             "persisted retry variant {variant}"
         );
+        let mut getq = req("get");
+        getq.put("id", st("A"));
+        assert_eq!(call(&r, 5, getq).0, 1004);
+        assert_eq!(call(&r, 8, req("list")).0, 1004);
         let mut noop = original.clone();
         noop.put("op_id", st(format!("noop-{variant}")));
         assert_eq!(call(&r, 2, noop).0, 1004, "unchanged variant {variant}");
@@ -1240,7 +1279,13 @@ fn imported_heads_validate_before_all_mutation_success_paths() {
     f.server.take();
     let r = f.registry();
     original.put("deadline_ms", num(50));
-    assert_ne!(call(&r, 2, original).0, 0);
+    let unavailable = call(&r, 2, original).0;
+    assert!(
+        matches!(unavailable, 5 | 17 | 1003),
+        "stopped store category {unavailable}"
+    );
+    assert!(!matches!(unavailable, 1001 | 1004 | 14));
+    println!("stopped owned store, cold50ms request: actual unavailable/timeout category {unavailable}, distinct from absent1001/incomplete1004/opID14");
     println!("cold imported wrong-ID/state/contribution/unrepresentable heads refuse1004 before retry/no-op/already-down success; heads unchanged and zero logical writes; valid retry/no-op/down, absent, malformed, unavailable and fingerprint-mismatch neighbors remain distinct");
 }
 
@@ -1431,4 +1476,177 @@ fn late_handoff_preserves_failed_cancel_and_never_resurrects_removed_token() {
         );
     }
     println!("explicit pause AFTER reply write BEFORE finalization lets other connection cancel; refused cancellation retains Cleanup after late sent(), succeeds later; successful cancellation stays removed and is not resurrected. Prior ordinary-timer and successful handoff controls retained");
+}
+
+#[test]
+fn contradictory_tags_refuse_capture_preserve_prior_state_and_accept_equivalent_objects() {
+    let f = Fixture::new("tag-coherence", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let raw = "{ \"n\":1e0, \"cohort\":\"A\", \"a\":[1, 2]}";
+    let expected = obj(vec![
+        ("a", arr(vec![num(1), num(2)])),
+        ("cohort", st("A")),
+        ("n", J::Num("1e0".into())),
+    ]);
+    let valid = reg(&r, "A", &me, "host", raw, None).get("record").clone();
+    assert_tags(&valid, "host", raw, &expected);
+    okay(&r, 8, req("list"));
+    let before = health(&r);
+    let mut invalid = valid.clone();
+    let mut entries = invalid.get("registrations").a().to_vec();
+    entries[0].put("tags", obj(vec![("cohort", st("B"))]));
+    invalid.put("registrations", arr(entries));
+    let mut bus = f.bus();
+    replace(&mut bus, &f.ns, "A", invalid.encode().into_bytes());
+    let stored = bus
+        .get(
+            &f.ns,
+            &format!("head/{}", hex("A")),
+            "inconsistent-before",
+            d(),
+        )
+        .unwrap()
+        .unwrap();
+    let mut q = req("get");
+    q.put("id", st("A"));
+    assert_eq!(call(&r, 5, q.clone()).0, 1004);
+    assert_eq!(call(&r, 8, req("list")).0, 1004);
+    let h = health(&r);
+    assert_eq!(h.get("records"), before.get("records"));
+    assert_eq!(h.get("watcher_handles"), before.get("watcher_handles"));
+    assert_eq!(
+        h.get("logical_persisted_bytes"),
+        before.get("logical_persisted_bytes")
+    );
+    let after = bus
+        .get(
+            &f.ns,
+            &format!("head/{}", hex("A")),
+            "inconsistent-after",
+            d(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.version, stored.version);
+    assert_eq!(after.bytes, stored.bytes);
+    replace(&mut bus, &f.ns, "A", valid.encode().into_bytes());
+    let fresh = okay(&r, 5, q);
+    assert_tags(fresh.get("record"), "host", raw, &expected);
+    let page = okay(&r, 8, req("list"));
+    assert_tags(&page.get("records").a()[0], "host", raw, &expected);
+    let mut filter = req("list");
+    filter.put("tag_key", st("a"));
+    filter.put("tag_value_bytes", st("[1, 2]"));
+    assert_eq!(okay(&r, 8, filter.clone()).get("registered").n(), Some(1));
+    filter.put("tag_value_bytes", st("[1,2]"));
+    assert_eq!(okay(&r, 8, filter).get("registered").n(), Some(0));
+    println!("contradictory imported tags refuse freshGET/capture1004 without rewriting head or dropping prior valid cache/watchers; restored equivalent objects preserve raw member order/whitespace and numeric1e0 spelling; exact value-byte cohorts remain distinct");
+}
+
+#[test]
+fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publication() {
+    for mode in 0..3 {
+        let f = Fixture::new(&format!("readback-{mode}"), &[]);
+        let r = f.registry();
+        let me = Process::open(std::process::id(), None).unwrap();
+        let mut competing = reg(&r, "A", &me, "host", "{\"cohort\":\"A\"}", None)
+            .get("record")
+            .clone();
+        competing.put("revision", num(41));
+        let mut event = competing.get("event").clone();
+        event.put("revision", num(41));
+        competing.put("event", event);
+        competing.put("last_op_id", st("external-fixture"));
+        if let J::Obj(ref mut fields) = competing {
+            fields.remove("last_request_fingerprint");
+        }
+        if mode == 0 {
+            let mut entries = competing.get("registrations").a().to_vec();
+            entries[0].put("tags", obj(vec![("cohort", st("B"))]));
+            competing.put("registrations", arr(entries));
+        }
+        let pipe = f.pipe.clone();
+        let ns = f.ns.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let seen = fired.clone();
+        r.set_m3_test_hook(Arc::new(move |phase| {
+            if phase == "before_caller_head" && !seen.swap(true, Ordering::SeqCst) {
+                let mut options = Options::new("competing-head-fixture", membus::MAX_FRAME);
+                options.scans = true;
+                let mut bus =
+                    Client::connect_pipe(std::path::Path::new(&pipe), options, d().local).unwrap();
+                let bytes = if mode == 2 {
+                    let token = bus.snapshot_open(&ns, "exact-envelope-open", d()).unwrap();
+                    let prefix = format!("revision/{}/{:020}/", hex("A"), 2);
+                    let page = bus
+                        .scan_prefix(
+                            &ns,
+                            &prefix,
+                            &token,
+                            &[],
+                            128,
+                            65536,
+                            "exact-envelope-read",
+                            d(),
+                        )
+                        .unwrap();
+                    assert!(page.done);
+                    assert_eq!(page.items.len(), 1);
+                    let value = page.items[0].1.bytes.clone();
+                    bus.snapshot_release(&ns, &token, "exact-envelope-release", d())
+                        .unwrap();
+                    value
+                } else {
+                    competing.encode().into_bytes()
+                };
+                replace(&mut bus, &ns, "A", bytes);
+            }
+            Ok(())
+        }));
+        let mut q = req("register");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(me.pid)),
+            ("creation_filetime", num(me.created)),
+            ("registration_id", st("host")),
+            ("tags_bytes", st("{\"cohort\":\"C\"}")),
+            ("expected_revision", num(1)),
+            ("op_id", st("caller-update")),
+        ] {
+            q.put(k, v);
+        }
+        let (code, answer) = call(&r, 2, q);
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(health(&r).get("logical_persisted_bytes").n().unwrap() > 0);
+        match mode {
+            0 => {
+                assert_eq!(code, 1004);
+                assert_eq!(r.m3_test_cached_revision("A"), None);
+            }
+            1 => {
+                assert_eq!(code, 12);
+                assert_eq!(r.m3_test_cached_revision("A"), Some(41));
+                assert_tags(
+                    get(&r, "A").get("record"),
+                    "host",
+                    "{\"cohort\":\"A\"}",
+                    &obj(vec![("cohort", st("A"))]),
+                );
+            }
+            _ => {
+                assert_eq!(code, 0);
+                assert_eq!(r.m3_test_cached_revision("A"), Some(2));
+                assert_eq!(answer.get("revision").n(), Some(2));
+                assert_tags(
+                    answer.get("record"),
+                    "host",
+                    "{\"cohort\":\"C\"}",
+                    &obj(vec![("cohort", st("C"))]),
+                );
+                assert_eq!(get(&r, "A").get("record"), answer.get("record"));
+            }
+        }
+    }
+    println!("explicit before-head barrier publishes competing value through actual shared SDK OS CAS: inconsistent tags→1004/cache removal, valid differing head→12/imported revision41, exact locally prepared envelope bytes published by fixture→readback success revision2. Original caller CAS conflicts; all cases already charged attempted publication, no lost-reply claim");
 }
