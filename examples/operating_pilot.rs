@@ -55,6 +55,10 @@ fn deadline() -> Deadline {
     }
 }
 fn connect_store(pipe: &str) -> StoreClient<membus::pipe_io::Pipe> {
+    assert!(
+        pipe.starts_with(r"\\.\pipe\") && pipe.len() > r"\\.\pipe\".len(),
+        "explicit Windows named-pipe endpoint required before SDK entry"
+    );
     let mut options = Options::new("registry-diagnostic-receiver", 512 * 1024);
     options.scans = true;
     options.subscriptions = true;

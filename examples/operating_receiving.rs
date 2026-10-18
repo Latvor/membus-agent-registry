@@ -116,6 +116,15 @@ fn deadline() -> Deadline {
         local: Instant::now() + Duration::from_secs(5),
     }
 }
+fn store_client(pipe: &str) -> StoreClient<membus::pipe_io::Pipe> {
+    let mut options = Options::new("registry-owned-release-caller", 512 * 1024);
+    options.scans = true;
+    options.subscriptions = true;
+    let store = StoreClient::connect_pipe(Path::new(pipe), options, deadline().local).unwrap();
+    assert!(store.negotiated().scans);
+    assert!(store.negotiated().subscriptions);
+    store
+}
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|v| v == "--child") {
@@ -124,11 +133,15 @@ fn main() {
         std::thread::sleep(Duration::from_secs(300));
         return;
     }
-    assert_eq!(
-        args.len(),
-        4,
-        "RESIDENT_EXE REGISTRY_EXE NEW_OWNED_DIRECTORY"
+    assert!(
+        (4..=5).contains(&args.len()),
+        "RESIDENT_EXE REGISTRY_EXE NEW_OWNED_DIRECTORY [STATUS_DELAY_MS]"
     );
+    let status_delay: u64 = args
+        .get(4)
+        .map(|v| v.to_str().unwrap().parse().unwrap())
+        .unwrap_or(0);
+    assert!(status_delay <= 30000);
     let resident = PathBuf::from(&args[1]);
     let registry = PathBuf::from(&args[2]);
     let root = PathBuf::from(&args[3]);
@@ -162,18 +175,21 @@ fn main() {
         &root,
         "store",
     );
-    let mut options = Options::new("registry-owned-release-caller", 512 * 1024);
-    options.scans = true;
-    options.subscriptions = true;
-    let mut store =
-        StoreClient::connect_pipe(Path::new(&store_pipe), options, deadline().local).unwrap();
-    println!("SDK HELLO/scans/subscriptions accepted by explicitly selected resident image");
+    let store = store_client(&store_pipe);
+    println!(
+        "SDK negotiated epoch={} frame={} scans={} subscriptions={}",
+        store.negotiated().epoch,
+        store.negotiated().max_frame,
+        store.negotiated().scans,
+        store.negotiated().subscriptions
+    );
+    drop(store);
     let service_args = vec![
         "serve".into(),
         "pipe".into(),
         registry_pipe.clone(),
         "--membus-pipe".into(),
-        store_pipe,
+        store_pipe.clone(),
         ns.clone(),
     ];
     let mut daemon = start(&registry, &service_args, &root, "registry1");
@@ -196,7 +212,9 @@ fn main() {
         c.exchange(9, &req("counts")).unwrap().get("registered").n(),
         Some(0)
     );
-    println!("real owned workload active while registered coverage is zero; launch is not gated");
+    println!(
+        "real owned workload active before enrollment, with diagnostic infrastructure available"
+    );
     let identity = Process::open(worker.0.id(), None).unwrap();
     let first = register(&mut c, "caller-A", &identity, None, "{\"opaque\":[1, 2]}");
     assert_eq!(first.get("record").get("state").s(), "up");
@@ -311,6 +329,9 @@ fn main() {
         *b = u8::from_str_radix(&sub.get("subscription").s()[i * 2..i * 2 + 2], 16).unwrap();
     }
     // A retained old daemon token is not assumed canceled merely by restart.
+    std::thread::sleep(Duration::from_millis(status_delay));
+    let mut store = store_client(&store_pipe);
+    println!("fresh status connection opened after {status_delay}ms optional qualification delay");
     let status = store
         .subscription_status(&ns, &token, "retained-old-token", deadline())
         .unwrap();
@@ -323,5 +344,5 @@ fn main() {
     let result = c.exchange(11, &cancel);
     println!("new daemon cancellation of old token: {result:?}");
     daemon.stop();
-    println!("PASS bounded release/caller encounter: 2 registered heads, 1 exact shared native watcher, 3 revisions, pinned lookup, raw tags, committed wakes, actual daemon restart and native death; no production namespace or default change");
+    println!("PASS bounded release/caller encounter: 2 registered heads, 1 exact shared native watcher, A pre-death revision3 followed by native-death publication, pinned lookup, raw tags, committed wakes and actual daemon restart; no production namespace or default change");
 }
