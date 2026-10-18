@@ -438,6 +438,7 @@ fn update_controls(
     hint: &Change,
     current: &J,
     old_tags: &str,
+    old_hint: &Change,
     other: Option<(&str, &J)>,
 ) -> J {
     assert_eq!(check_update(binding, hint, current), Ok(()));
@@ -486,11 +487,9 @@ fn update_controls(
         ("rejection", st("requested_tags_not_observed")),
     ]));
     let mut older = hint.clone();
-    older.version = binding
-        .kv_version
-        .checked_sub(1)
-        .filter(|v| *v > 0)
-        .unwrap();
+    assert_eq!(old_hint.key, binding.head_key);
+    assert!(old_hint.version > 0 && old_hint.version < binding.kv_version);
+    older.version = old_hint.version;
     assert_eq!(
         check_update(binding, &older, current),
         Err("older_same_head_hint")
@@ -498,6 +497,7 @@ fn update_controls(
     controls.push(obj(vec![
         ("case", st("older_same_head_hint_current_record_neighbor")),
         ("rejection", st("older_same_head_hint")),
+        ("actual_earlier_head_version", num(old_hint.version)),
     ]));
     obj(vec![("scope", st("controlled typed neighbors execute the same checker; no control is a published mutation or native adoption")), ("cases", arr(controls))])
 }
@@ -874,6 +874,11 @@ fn pilot(
                                     &hint,
                                     &answer,
                                     &old_tags,
+                                    &hints
+                                        .iter()
+                                        .find(|(_, a)| a.get("record").get("id").s() == id)
+                                        .unwrap()
+                                        .0,
                                     other.as_ref().map(|(key, value)| (key.as_str(), value)),
                                 ),
                             );
@@ -925,6 +930,7 @@ fn pilot(
     daemon.stop();
     server.stop();
     ready.put("owned_services_directly_stopped_waited", J::Bool(true));
+    ready.put("disposition", st("completed_bounded_diagnostics"));
     write_json(root, "PILOT_RESULT.json", &ready);
     println!("bounded actual producer pilot completed: {} current diagnostic heads; owned services stopped; outer Job receipt required", admitted.len());
     true
