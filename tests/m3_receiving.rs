@@ -192,6 +192,28 @@ fn replace(c: &mut Client<Pipe>, ns: &str, id: &str, value: Vec<u8>) {
         .unwrap();
     c.mutate(&mut a, d()).unwrap();
 }
+fn revision_bytes(c: &mut Client<Pipe>, ns: &str, id: &str, revision: u64) -> Vec<u8> {
+    let token = c.snapshot_open(ns, "fixture-envelope-open", d()).unwrap();
+    let prefix = format!("revision/{}/{revision:020}/", hex(id));
+    let page = c
+        .scan_prefix(
+            ns,
+            &prefix,
+            &token,
+            &[],
+            128,
+            65536,
+            "fixture-envelope-read",
+            d(),
+        )
+        .unwrap();
+    assert!(page.done);
+    assert_eq!(page.items.len(), 1);
+    let value = page.items[0].1.bytes.clone();
+    c.snapshot_release(ns, &token, "fixture-envelope-release", d())
+        .unwrap();
+    value
+}
 fn sink(endpoint: &str) -> Pipe {
     #[link(name = "kernel32")]
     extern "system" {
@@ -1490,6 +1512,7 @@ fn contradictory_tags_refuse_capture_preserve_prior_state_and_accept_equivalent_
         ("n", J::Num("1e0".into())),
     ]);
     let valid = reg(&r, "A", &me, "host", raw, None).get("record").clone();
+    let version = get(&r, "A").get("kv_version").n().unwrap();
     assert_tags(&valid, "host", raw, &expected);
     okay(&r, 8, req("list"));
     let before = health(&r);
@@ -1530,6 +1553,10 @@ fn contradictory_tags_refuse_capture_preserve_prior_state_and_accept_equivalent_
         .unwrap();
     assert_eq!(after.version, stored.version);
     assert_eq!(after.bytes, stored.bytes);
+    assert!(
+        r.m3_test_cached_matches("A", version, &valid),
+        "complete cache/version must survive before any repairing read"
+    );
     replace(&mut bus, &f.ns, "A", valid.encode().into_bytes());
     let fresh = okay(&r, 5, q);
     assert_tags(fresh.get("record"), "host", raw, &expected);
@@ -1566,6 +1593,7 @@ fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publicat
             entries[0].put("tags", obj(vec![("cohort", st("B"))]));
             competing.put("registrations", arr(entries));
         }
+        let expected_competing = competing.clone();
         let pipe = f.pipe.clone();
         let ns = f.ns.clone();
         let fired = Arc::new(AtomicBool::new(false));
@@ -1577,26 +1605,7 @@ fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publicat
                 let mut bus =
                     Client::connect_pipe(std::path::Path::new(&pipe), options, d().local).unwrap();
                 let bytes = if mode == 2 {
-                    let token = bus.snapshot_open(&ns, "exact-envelope-open", d()).unwrap();
-                    let prefix = format!("revision/{}/{:020}/", hex("A"), 2);
-                    let page = bus
-                        .scan_prefix(
-                            &ns,
-                            &prefix,
-                            &token,
-                            &[],
-                            128,
-                            65536,
-                            "exact-envelope-read",
-                            d(),
-                        )
-                        .unwrap();
-                    assert!(page.done);
-                    assert_eq!(page.items.len(), 1);
-                    let value = page.items[0].1.bytes.clone();
-                    bus.snapshot_release(&ns, &token, "exact-envelope-release", d())
-                        .unwrap();
-                    value
+                    revision_bytes(&mut bus, &ns, "A", 2)
                 } else {
                     competing.encode().into_bytes()
                 };
@@ -1616,9 +1625,17 @@ fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publicat
         ] {
             q.put(k, v);
         }
+        let prior_charge = health(&r).get("logical_persisted_bytes").n().unwrap();
         let (code, answer) = call(&r, 2, q);
         assert!(fired.load(Ordering::SeqCst));
-        assert!(health(&r).get("logical_persisted_bytes").n().unwrap() > 0);
+        let mut observed = f.bus();
+        let prepared = revision_bytes(&mut observed, &f.ns, "A", 2);
+        let delta = health(&r).get("logical_persisted_bytes").n().unwrap() - prior_charge;
+        assert_eq!(
+            delta,
+            2 * prepared.len() as u64,
+            "both this envelope and head attempt must be charged"
+        );
         match mode {
             0 => {
                 assert_eq!(code, 1004);
@@ -1627,6 +1644,19 @@ fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publicat
             1 => {
                 assert_eq!(code, 12);
                 assert_eq!(r.m3_test_cached_revision("A"), Some(41));
+                let current = observed
+                    .get(
+                        &f.ns,
+                        &format!("head/{}", hex("A")),
+                        "fixture-cache-oracle",
+                        d(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    r.m3_test_cached_matches("A", current.version, &expected_competing),
+                    "full competing payload/version before fresh registry GET"
+                );
                 assert_tags(
                     get(&r, "A").get("record"),
                     "host",
@@ -1649,4 +1679,246 @@ fn actual_competing_head_readback_distinguishes_invalid_valid_and_exact_publicat
         }
     }
     println!("explicit before-head barrier publishes competing value through actual shared SDK OS CAS: inconsistent tags→1004/cache removal, valid differing head→12/imported revision41, exact locally prepared envelope bytes published by fixture→readback success revision2. Original caller CAS conflicts; all cases already charged attempted publication, no lost-reply claim");
+}
+
+#[test]
+fn warm_new_operations_validate_current_head_but_replays_keep_history() {
+    let mut f = Fixture::new("warm-admission", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let a = reg(&r, "A", &me, "host", "{\"cohort\":\"A\"}", None)
+        .get("record")
+        .clone();
+    reg(&r, "B", &me, "host", "{}", None);
+    let mut end = req("unregister");
+    for (k, v) in [
+        ("id", st("B")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("host")),
+        ("expected_revision", num(1)),
+        ("op_id", st("end-B")),
+    ] {
+        end.put(k, v);
+    }
+    let b = okay(&r, 3, end.clone()).get("record").clone();
+    let mut original = parse(a.get("last_request_fingerprint").s()).unwrap();
+    original.put("op_id", a.get("last_op_id").clone());
+    original.put("deadline_ms", num(5000));
+    let mut bus = f.bus();
+    for (id, valid) in [("A", &a), ("B", &b)] {
+        let mut bad = valid.clone();
+        let mut entries = bad.get("registrations").a().to_vec();
+        entries[0].put("tags", obj(vec![("wrong", num(1))]));
+        bad.put("registrations", arr(entries));
+        replace(&mut bus, &f.ns, id, bad.encode().into_bytes());
+    }
+    let before_a = bus
+        .get(&f.ns, &format!("head/{}", hex("A")), "warm-before-A", d())
+        .unwrap()
+        .unwrap();
+    let before_b = bus
+        .get(&f.ns, &format!("head/{}", hex("B")), "warm-before-B", d())
+        .unwrap()
+        .unwrap();
+    let mut q = req("get");
+    q.put("id", st("A"));
+    assert_eq!(call(&r, 5, q).0, 1004);
+    assert_eq!(call(&r, 8, req("list")).0, 1004);
+    let charge = health(&r).get("logical_persisted_bytes").n();
+    assert_eq!(okay(&r, 2, original.clone()).get("revision").n(), Some(1));
+    let mut fresh = original.clone();
+    fresh.put("op_id", st("new-warm-noop"));
+    fresh.put("expected_revision", num(1));
+    assert_eq!(
+        call(&r, 2, fresh.clone()).0,
+        1004,
+        "new warm operation cannot return cached OS success"
+    );
+    let mut fresh_end = end.clone();
+    fresh_end.put("op_id", st("new-warm-down"));
+    fresh_end.put("expected_revision", num(2));
+    assert_eq!(call(&r, 3, fresh_end.clone()).0, 1004);
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), charge);
+    for (id, old) in [("A", before_a), ("B", before_b)] {
+        let now = bus
+            .get(&f.ns, &format!("head/{}", hex(id)), "warm-unchanged", d())
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.version, old.version);
+        assert_eq!(now.bytes, old.bytes);
+    }
+    replace(&mut bus, &f.ns, "A", a.encode().into_bytes());
+    replace(&mut bus, &f.ns, "B", b.encode().into_bytes());
+    assert_eq!(okay(&r, 2, fresh.clone()).get("revision").n(), Some(1));
+    assert_eq!(okay(&r, 3, fresh_end).get("revision").n(), Some(2));
+    let mut newer = a.clone();
+    newer.put("revision", num(3));
+    newer.put("last_op_id", st("external-newer"));
+    let mut event = newer.get("event").clone();
+    event.put("revision", num(3));
+    newer.put("event", event);
+    if let J::Obj(ref mut fields) = newer {
+        fields.remove("last_request_fingerprint");
+    }
+    let mut entries = newer.get("registrations").a().to_vec();
+    entries[0].put("tags_bytes", st("{\"cohort\":\"C\"}"));
+    entries[0].put("tags", obj(vec![("cohort", st("C"))]));
+    newer.put("registrations", arr(entries));
+    replace(&mut bus, &f.ns, "A", newer.encode().into_bytes());
+    fresh.put("op_id", st("new-stale-revision"));
+    assert_eq!(call(&r, 2, fresh.clone()).0, 12);
+    fresh.put("op_id", st("new-current-noop"));
+    fresh.put("expected_revision", num(3));
+    fresh.put("tags_bytes", st("{\"cohort\":\"C\"}"));
+    assert_eq!(okay(&r, 2, fresh.clone()).get("revision").n(), Some(3));
+    assert_eq!(okay(&r, 2, original.clone()).get("revision").n(), Some(1));
+    assert_eq!(get(&r, "A").get("record").get("revision").n(), Some(3));
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), charge);
+    f.server.take();
+    fresh.put("op_id", st("new-unavailable-noop"));
+    fresh.put("deadline_ms", num(50));
+    let code = call(&r, 2, fresh).0;
+    assert!(matches!(code, 5 | 17 | 1003));
+    assert_eq!(okay(&r, 2, original).get("revision").n(), Some(1));
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), charge);
+    println!("new warm registration/already-down no-ops refuse inconsistent committed heads with zero new registry charge and unchanged heads; current valid/no-op/stale-revision/unavailable neighbors distinguished; matching recognized historical replay remains revision1 even when current head is3 or unavailable");
+}
+
+#[test]
+fn warm_eviction_retains_shared_membership_until_native_observation_or_valid_retirement() {
+    let mut f = Fixture::new("warm-watch", &[]);
+    let r = f.registry();
+    let child = owned_child();
+    let p = Process::open(child.0.id(), None).unwrap();
+    let a = reg(&r, "A", &p, "host", "{}", None).get("record").clone();
+    reg(&r, "B", &p, "host", "{}", None);
+    let mut invalid = a.clone();
+    let mut entries = invalid.get("registrations").a().to_vec();
+    entries[0].put("tags", obj(vec![("wrong", num(1))]));
+    invalid.put("registrations", arr(entries));
+    let pipe = f.pipe.clone();
+    let ns = f.ns.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    r.set_m3_test_hook(Arc::new(move |phase| {
+        if phase == "before_caller_head" && !flag.swap(true, Ordering::SeqCst) {
+            let mut bus = Client::connect_pipe(
+                std::path::Path::new(&pipe),
+                Options::new("watch-conflict", membus::MAX_FRAME),
+                d().local,
+            )
+            .unwrap();
+            replace(&mut bus, &ns, "A", invalid.encode().into_bytes());
+        }
+        Ok(())
+    }));
+    let mut q = req("register");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(p.pid)),
+        ("creation_filetime", num(p.created)),
+        ("registration_id", st("host")),
+        ("tags_bytes", st("{\"new\":1}")),
+        ("expected_revision", num(1)),
+        ("op_id", st("warm-watch-conflict")),
+    ] {
+        q.put(k, v);
+    }
+    assert_eq!(call(&r, 2, q).0, 1004);
+    assert_eq!(r.m3_test_cached_revision("A"), None);
+    let mut absent = req("get");
+    absent.put("id", st("unrelated-absent"));
+    assert_eq!(call(&r, 5, absent).0, 1001);
+    assert!(r.m3_test_observes("A", p.pid, p.created));
+    assert!(r.m3_test_observes("B", p.pid, p.created));
+    assert_eq!(health(&r).get("watcher_handles").n(), Some(1));
+    assert_eq!(health(&r).get("observation_memberships").n(), Some(2));
+    let mut bus = f.bus();
+    let stored = bus
+        .get(
+            &f.ns,
+            &format!("head/{}", hex("A")),
+            "before-native-end",
+            d(),
+        )
+        .unwrap()
+        .unwrap();
+    drop(child);
+    r.m3_test_tick();
+    assert_eq!(get(&r, "B").get("record").get("state").s(), "down");
+    assert_eq!(
+        health(&r).get("pending_down_records").n(),
+        Some(1),
+        "A must remain pending before repair despite B's surviving shared handle"
+    );
+    assert_eq!(health(&r).get("observation_memberships").n(), Some(1));
+    assert_eq!(call(&r, 8, req("list")).0, 1004);
+    let after = bus
+        .get(
+            &f.ns,
+            &format!("head/{}", hex("A")),
+            "unrepaired-native-end",
+            d(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.version, stored.version);
+    assert_eq!(after.bytes, stored.bytes);
+    replace(&mut bus, &f.ns, "A", a.encode().into_bytes());
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    assert_eq!(
+        get(&r, "A").get("record").get("down_basis").s(),
+        "kernel_wait_exact_identity"
+    );
+    assert_eq!(get(&r, "B").get("record").get("revision").n(), Some(2));
+    let next = owned_child();
+    let np = Process::open(next.0.id(), None).unwrap();
+    reg(&r, "A", &np, "host", "{}", Some(2));
+    let mut ended = get(&r, "A").get("record").clone();
+    assert_eq!(ended.get("generation").n(), Some(2));
+    ended.put("revision", num(4));
+    ended.put("state", st("down"));
+    ended.put("down_basis", st("caller_reported"));
+    ended.put("last_op_id", st("external-end"));
+    let mut event = ended.get("event").clone();
+    event.put("revision", num(4));
+    ended.put("event", event);
+    if let J::Obj(ref mut fields) = ended {
+        fields.remove("last_request_fingerprint");
+    }
+    let mut entries = ended.get("registrations").a().to_vec();
+    for entry in &mut entries {
+        entry.put("state", st("down"));
+        entry.put("down_basis", st("caller_reported"));
+    }
+    ended.put("registrations", arr(entries));
+    replace(&mut bus, &f.ns, "A", ended.encode().into_bytes());
+    assert_eq!(get(&r, "A").get("record").get("revision").n(), Some(4));
+    assert!(!r.m3_test_observes("A", np.pid, np.created));
+    drop(next);
+    r.m3_test_tick();
+    assert_eq!(get(&r, "A").get("record").get("revision").n(), Some(4));
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    let live = owned_child();
+    let lp = Process::open(live.0.id(), None).unwrap();
+    reg(&r, "C", &lp, "host", "{}", None);
+    reg(&r, "D", &lp, "host", "{}", None);
+    r.m3_test_evict("absent-timer-only");
+    f.server.take();
+    f.root = f.root.join("fresh-store-absence");
+    fs::create_dir_all(&f.root).unwrap();
+    f.start(&[]);
+    for id in ["C", "D"] {
+        let mut missing = req("get");
+        missing.put("id", st(id));
+        assert_eq!(call(&r, 5, missing).0, 1001);
+        assert!(!r.m3_test_observes(id, lp.pid, lp.created));
+        if id == "C" {
+            assert!(r.m3_test_observes("D", lp.pid, lp.created));
+        }
+    }
+    assert_eq!(health(&r).get("watcher_handles").n(), Some(0));
+    println!("actual invalid competing readback evicts cache, unrelated point read preserves exact A/B membership on shared live identity; native end creates A pending before repair while B settles; valid head restoration settles A. New generation and validated registration end retire ownership without stale down. Fresh owned-store epoch confirms C/D absence individually; existing test timer helper defers full reconstruction for that point-read neighbor, old state files retained");
 }

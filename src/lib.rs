@@ -115,11 +115,55 @@ fn physical(identity: (u32, u64)) -> &'static str {
         Err(_) => "unknown",
     }
 }
-fn prune(s: &mut State) {
+const OBSERVATION_IDS: usize = 2000;
+const OBSERVATION_BYTES: usize = 128 * 1024 * 1024;
+fn observation_pairs(s: &State) -> impl Iterator<Item = ((u32, u64), &str)> {
+    s.watch
+        .iter()
+        .flat_map(|(identity, w)| w.ids.iter().map(move |id| (*identity, id.as_str())))
+        .chain(
+            s.pending_down
+                .iter()
+                .flat_map(|(identity, ids)| ids.iter().map(move |id| (*identity, id.as_str()))),
+        )
+}
+fn observation_usage<'a>(
+    pairs: impl IntoIterator<Item = ((u32, u64), &'a str)>,
+) -> (usize, usize, usize) {
+    let pairs: std::collections::HashSet<_> = pairs.into_iter().collect();
+    let ids: std::collections::HashSet<_> = pairs.iter().map(|(_, id)| *id).collect();
+    let identities: std::collections::HashSet<_> =
+        pairs.iter().map(|(identity, _)| *identity).collect();
+    let bytes = identities
+        .len()
+        .saturating_mul(128)
+        .saturating_add(pairs.iter().map(|(_, id)| 32 + id.len()).sum::<usize>());
+    (ids.len(), pairs.len(), bytes)
+}
+fn check_observations<'a>(
+    pairs: impl IntoIterator<Item = ((u32, u64), &'a str)>,
+) -> Result<(), u16> {
+    let (ids, _, bytes) = observation_usage(pairs);
+    if ids > OBSERVATION_IDS || bytes > OBSERVATION_BYTES {
+        Err(7)
+    } else {
+        Ok(())
+    }
+}
+fn can_attach(s: &State, id: &str, identity: (u32, u64)) -> Result<(), u16> {
+    check_observations(observation_pairs(s).chain(std::iter::once((identity, id))))
+}
+fn retire_watch_id(s: &mut State, id: &str) {
+    s.watch.retain(|_, w| {
+        w.ids.retain(|v| v != id);
+        !w.ids.is_empty()
+    });
+}
+fn prune(s: &mut State, complete: bool) {
     let records = &s.records;
     s.watch.retain(|identity, w| {
         w.ids.retain(|id| {
-            records.get(id).is_some_and(|(_, r)| {
+            records.get(id).map_or(!complete, |(_, r)| {
                 r.get("registrations")
                     .a()
                     .iter()
@@ -159,6 +203,26 @@ pub struct Registry {
     namespace: String,
     state: Mutex<State>,
     pub epoch: u64,
+}
+fn persisted_replay(s: &State, id: &str, opid: &str, fingerprint: &str) -> Option<(u16, J)> {
+    let (_, record) = s.records.get(id)?;
+    if record.get("last_op_id").s() != opid {
+        return None;
+    }
+    if record.get("last_request_fingerprint").is_null() {
+        return Some(error(1004, "legacy_operation_fingerprint_unavailable"));
+    }
+    if record.get("last_request_fingerprint").s() != fingerprint {
+        return Some(error(14, "op_id_mismatch"));
+    }
+    Some((
+        0,
+        obj(vec![
+            ("record", record.clone()),
+            ("revision", num(number(record, "revision"))),
+            ("achieved_ack", st("os")),
+        ]),
+    ))
 }
 /// Owns a known token until the transport completes its reply write.
 /// A completed write is not proof of receipt or semantic uptake.
@@ -259,6 +323,22 @@ impl Registry {
             .map(|(_, record)| number(record, "revision"))
     }
     #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_cached_matches(&self, id: &str, version: u64, record: &J) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .get(id)
+            .is_some_and(|(v, r)| *v == version && r == record)
+    }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_observes(&self, id: &str, pid: u32, created: u64) -> bool {
+        let s = self.state.lock().unwrap();
+        s.watch
+            .get(&(pid, created))
+            .is_some_and(|w| w.ids.iter().any(|v| v == id))
+    }
+    #[cfg(feature = "m3-test-hooks")]
     pub fn m3_test_attempts(&self) -> Vec<J> {
         self.state
             .lock()
@@ -329,6 +409,8 @@ impl Registry {
                 return Err(7);
             }
             s.records.insert(id.to_string(), (version, record));
+        } else {
+            retire_watch_id(s, id);
         }
         Ok(())
     }
@@ -487,6 +569,7 @@ impl Registry {
                         },
                     )
                 };
+                let confirmed_missing = matches!(&reconcile, Ok(None));
                 if let Ok(Some((v, data))) = reconcile {
                     if data == bytes.as_bytes() {
                         s.records.insert(id.to_string(), (v, record.clone()));
@@ -511,6 +594,9 @@ impl Registry {
                     }
                 } else {
                     s.records.remove(id);
+                    if confirmed_missing {
+                        retire_watch_id(s, id);
+                    }
                 }
                 return Err(code);
             }
@@ -726,10 +812,15 @@ impl Registry {
             .saturating_sub(started.elapsed().as_millis() as u32)
             .max(1);
         if op == "health" {
+            let (observed_ids, observed_pairs, observation_bytes) =
+                observation_usage(observation_pairs(&s));
             return (
                 0,
                 obj(vec![
                     ("watcher_handles", num(s.watch.len())),
+                    ("observation_ids", num(observed_ids)),
+                    ("observation_memberships", num(observed_pairs)),
+                    ("observation_logical_bytes", num(observation_bytes)),
                     ("native_handle_count", num(native::handles())),
                     ("closed_watcher_handles", num(s.closed_handles)),
                     ("native_wait_errors", num(s.wait_errors)),
@@ -792,6 +883,7 @@ impl Registry {
             return error(3, "invalid_id");
         }
         let mut store_epoch = 0;
+        let was_cached = s.records.contains_key(id);
         let loaded = if opcode == 5 {
             self.fresh_head(&mut s, id, started + Duration::from_millis(budget))
                 .map(|epoch| store_epoch = epoch)
@@ -856,23 +948,8 @@ impl Registry {
             fields.remove("op_id");
         }
         let fingerprint = fp.encode();
-        if let Some((_, record)) = s.records.get(id) {
-            if record.get("last_op_id").s() == opid {
-                if record.get("last_request_fingerprint").is_null() {
-                    return error(1004, "legacy_operation_fingerprint_unavailable");
-                }
-                if record.get("last_request_fingerprint").s() != fingerprint {
-                    return error(14, "op_id_mismatch");
-                }
-                return (
-                    0,
-                    obj(vec![
-                        ("record", record.clone()),
-                        ("revision", num(number(record, "revision"))),
-                        ("achieved_ack", st("os")),
-                    ]),
-                );
-            }
+        if let Some(answer) = persisted_replay(&s, id, opid, &fingerprint) {
+            return answer;
         }
         s.dedup
             .retain(|_, v| v.at.elapsed() < Duration::from_secs(600));
@@ -892,6 +969,17 @@ impl Registry {
                 > 32 * 1024 * 1024
         {
             return error(18, "dedup_full");
+        }
+        // Unrecognized operations need a current validated base, including no-ops.
+        // Recognized historical outcomes above deliberately retain their revision.
+        if was_cached {
+            if let Err(code) = self.fresh_head(&mut s, id, started + Duration::from_millis(budget))
+            {
+                return error(code, "current_head_unavailable_or_incomplete");
+            }
+            if let Some(answer) = persisted_replay(&s, id, opid, &fingerprint) {
+                return answer;
+            }
         }
         let req_pid = number(&request, "pid");
         if req_pid == 0 || req_pid > u32::MAX as u64 {
@@ -951,6 +1039,11 @@ impl Registry {
                 ("registrations", arr(vec![])),
             ])
         });
+        if op != "unregister" {
+            if let Err(code) = can_attach(&s, id, identity) {
+                return error(code, "observation_capacity");
+            }
+        }
         let old_identity = ident(record.get("process"));
         if op == "unregister" {
             if prior.is_none() {
@@ -1184,7 +1277,7 @@ impl Registry {
                 if op != "unregister" {
                     Self::attach(&mut s, id, process.unwrap());
                 }
-                prune(&mut s);
+                prune(&mut s, false);
                 s.dedup.insert(
                     opid.into(),
                     Saved {

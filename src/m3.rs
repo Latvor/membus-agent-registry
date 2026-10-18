@@ -306,9 +306,22 @@ fn project(mut record: J) -> J {
 impl Registry {
     pub(super) fn rebuild(&self, s: &mut State, until: Instant) -> Result<(), u16> {
         let (epoch, records) = heads(&self.kv_pipe, &self.namespace, until)?;
+        check_observations(
+            s.pending_down
+                .iter()
+                .flat_map(|(identity, ids)| ids.iter().map(move |id| (*identity, id.as_str())))
+                .chain(records.iter().flat_map(|(id, (_, record))| {
+                    record
+                        .get("registrations")
+                        .a()
+                        .iter()
+                        .filter(|v| v.get("state").s() == "up")
+                        .map(move |v| (ident(v.get("process")), id.as_str()))
+                })),
+        )?;
         // No partial scan replaces a previously useful cache or its watchers.
         s.records = records;
-        prune(s);
+        prune(s, true);
         let mut live = Vec::new();
         let mut dead: HashMap<(u32, u64), Vec<String>> = HashMap::new();
         for (id, (_, r)) in &s.records {
@@ -397,8 +410,9 @@ impl Registry {
             s.records.insert(id.into(), (v.version, r));
         } else {
             s.records.remove(id);
+            retire_watch_id(s, id);
         }
-        prune(s);
+        prune(s, false);
         Ok(c.negotiated().epoch)
     }
     pub(super) fn cleanup_subscriptions(&self, s: &mut State) {

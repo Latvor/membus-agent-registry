@@ -73,6 +73,10 @@ immutable revision/<hex-id>/<revision>/<content-hash> then conditionally publish
 acknowledgement. Events are persisted in those records; committed-head hints use
 the existing membus.change/1 delivery and fresh GET reconciliation described below.
 Same op_id and normalized request repeat the original revision for10min;
+recognized historical replay retains its recorded revision. An unrecognized new
+operation validates the current committed head before no-publication success;
+invalid or unavailable readback cannot become cached success. This point check
+does not prevent another writer changing the head after observation.
 changed request refuses. Dedupe8192 entries/32MiB, cached records2000/32MiB, attempted
 logical value writes128MiB per daemon run,256KiB revision bound. Content-keyed envelopes keep distinct orphan attempts separate; stored bytes verify hash collisions before reuse. On uncertain head publication an exact head readback establishes its outcome; competing heads refresh the cache. Diagnostics expose logical
 attempted bytes, watcher/native handle counts and registered_only coverage.
@@ -104,6 +108,15 @@ An unchanged uncertain phase or changed store epoch retains work for disposition
 Kernel wait, creation mismatch and OS87 absence retain distinct down bases.
 Internal down publication clears unrelated caller retry fingerprints.
 Health separates pending-down count/last error from committed-scan completeness.
+Cache gaps after invalid/unavailable reconciliation preserve exact watcher
+membership. Partial point reads prune only proven ended/replaced membership;
+confirmed absence retires only that ID, while complete validated capture can
+retire absent IDs. Native end transfers retained membership into pending work.
+Live and pending observation ownership jointly reserve at most2000 distinct IDs
+and128MiB logical units:128 per identity and32 plus ID bytes per identity/ID pair,
+deduplicated across live/pending maps. Admission and complete reconstruction
+check this reserve before adding owners. Health reports IDs, memberships and
+logical bytes; this is an accounting bound, not measured physical memory.
 Namespace snapshots also charge retained revision envelopes before these head
 limits apply; effective store snapshot capacity/history policy is a dependency.
 

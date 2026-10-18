@@ -202,6 +202,7 @@ impl Publication {
             .map_err(kv_code)?;
         let Some((version, value)) = current else {
             s.records.remove(&self.id);
+            retire_watch_id(s, &self.id);
             return Ok(Progress::Complete);
         };
         let record = json::parse_record(std::str::from_utf8(&value).map_err(|_| 1004u16)?)
