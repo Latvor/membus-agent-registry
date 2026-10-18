@@ -74,6 +74,7 @@ fn serve<S: Read + Write>(
         }
         stream.write_all(&encoded)?;
         if let Some(guard) = handoff {
+            registry.m3_reply_written()?;
             guard.sent();
         }
     }

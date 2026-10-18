@@ -78,6 +78,12 @@ incomplete scans retain the previous cache and report incomplete. Up contributio
 reattach one exact-identity watcher; proven dead identities enter the existing
 conditional down path. Unknown identity never becomes down. The watcher refreshes
 every60s and retries failed reconstruction after5s.
+Restored native monitoring requires successful complete reconstruction. A cold
+instance whose capture persistently refuses has no previous watchers or queued
+deaths; fresh point GET, retry success and zero pending work do not restore them.
+The32MiB publication/cache allowance does not imply capture within the smaller
+16MiB head-key/value bound. Valid representable heads within that count/byte
+limit and sufficient backing capacity for all charged history are prerequisites.
 Pending deaths are deduplicated and discharged per record. Already completed
 transitions do not create another revision because a sibling publication failed.
 Missing cache entries require a fresh validated point read before responsibility
@@ -125,6 +131,8 @@ Transport replies hold an in-flight token guard through encoding and write.
 Bounds, encoding or write failure returns known-token ownership to cleanup;
 direct Rust dispatch hands the returned value to its caller. A successful write
 still does not prove that a caller received the token.
+Late reply finalization changes only a still-in-flight entry, preserving later
+cancellation intent and never resurrecting a successfully removed token.
 Cancellation, confirmed missing token or epoch change discharge that known work.
 Health reports tracked and cleanup-owed counts. Lost SUBSCRIBE replies before the
 token is known and durable cleanup across daemon loss remain unsupported lifecycle

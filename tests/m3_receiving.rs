@@ -239,6 +239,23 @@ fn token(s: &J) -> [u8; 16] {
     }
     t
 }
+fn ids(page: &J) -> Vec<String> {
+    page.get("records")
+        .a()
+        .iter()
+        .map(|r| r.get("id").s().to_owned())
+        .collect()
+}
+fn assert_tags(record: &J, registration: &str, tags: &str) {
+    let entry = record
+        .get("registrations")
+        .a()
+        .iter()
+        .find(|v| v.get("registration_id").s() == registration)
+        .unwrap();
+    assert_eq!(entry.get("tags_bytes").s(), tags);
+    assert_eq!(entry.get("tags"), &parse(tags).unwrap());
+}
 fn stop_registry(r: Arc<Registry>) {
     let weak = Arc::downgrade(&r);
     drop(r);
@@ -345,6 +362,18 @@ fn multi_page_rebuild_live_contribution_counts_unknown_and_cache_retention() {
     q.put("op_id", st("incidental-new-id"));
     let page = okay(&r, 8, q.clone());
     assert_eq!(page.get("records").a().len(), 2);
+    let mut delivered = ids(&all);
+    delivered.extend(ids(&page));
+    let mut expected = vec!["base".to_owned()];
+    expected.extend((0..129).map(|i| format!("page-{i:03}")));
+    assert_eq!(delivered, expected);
+    assert_eq!(
+        delivered
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        130
+    );
     q.put("state", st("down"));
     assert_eq!(call(&r, 8, q).0, 3);
     reg(&r, "base", &me, "sibling", "{\"cohort\":\"B\"}", None);
@@ -587,39 +616,34 @@ fn actual_cli_and_hint_helper_use_committed_head_and_pinned_pages() {
         sub.get("snapshot").get("cursor").s().into(),
     ]);
     assert_eq!(rest.get("records").a().len(), 2);
+    let mut delivered = ids(sub.get("snapshot"));
+    delivered.extend(ids(&rest));
+    let mut expected = vec!["A".to_owned()];
+    expected.extend((0..129).map(|i| format!("cli-{i:03}")));
+    assert_eq!(delivered, expected);
+    assert_eq!(
+        delivered
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        130
+    );
     let other = f.registry();
     reg(&other, "A", &me, "host", "{\"new\":2}", Some(1));
     listener.connect().unwrap();
     let old = receive(&mut listener);
-    assert_eq!(
-        client
-            .reconcile_hint(&sub, &old)
-            .unwrap()
-            .get("record")
-            .get("revision")
-            .n(),
-        Some(2)
-    );
+    let answer = client.reconcile_hint(&sub, &old).unwrap();
+    assert_eq!(answer.get("record").get("revision").n(), Some(2));
+    assert_tags(answer.get("record"), "host", "{\"new\":2}");
+    assert_eq!(answer.get("kv_version").n(), Some(old.version));
     reg(&other, "A", &me, "host", "{\"new\":3}", Some(2));
     let new = receive(&mut listener);
-    assert_eq!(
-        client
-            .reconcile_hint(&sub, &new)
-            .unwrap()
-            .get("record")
-            .get("revision")
-            .n(),
-        Some(3)
-    );
-    assert_eq!(
-        client
-            .reconcile_hint(&sub, &old)
-            .unwrap()
-            .get("record")
-            .get("revision")
-            .n(),
-        Some(3)
-    );
+    for hint in [&new, &old] {
+        let answer = client.reconcile_hint(&sub, hint).unwrap();
+        assert_eq!(answer.get("record").get("revision").n(), Some(3));
+        assert_tags(answer.get("record"), "host", "{\"new\":3}");
+        assert_eq!(answer.get("kv_version").n(), Some(new.version));
+    }
     for kind in 0..4 {
         let mut hint = new.clone();
         let mut binding = sub.clone();
@@ -903,28 +927,19 @@ fn accepted_depth_and_representation_cross_real_reply_wrappers() {
     }
     let registered = client.exchange(2, &q).unwrap();
     assert_eq!(registered.get("revision").n(), Some(1));
+    assert_tags(registered.get("record"), "host", &tags);
     let mut q = req("get");
     q.put("id", st("deep"));
-    assert_eq!(
-        client
-            .exchange(5, &q)
-            .unwrap()
-            .get("record")
-            .get("revision")
-            .n(),
-        Some(1)
-    );
-    assert_eq!(
-        client
-            .exchange(8, &req("list"))
-            .unwrap()
-            .get("registered")
-            .n(),
-        Some(1)
-    );
+    let answer = client.exchange(5, &q).unwrap();
+    assert_eq!(answer.get("record").get("revision").n(), Some(1));
+    assert_tags(answer.get("record"), "host", &tags);
+    let answer = client.exchange(8, &req("list")).unwrap();
+    assert_eq!(answer.get("registered").n(), Some(1));
+    assert_tags(&answer.get("records").a()[0], "host", &tags);
     let endpoint = format!(r"\\.\pipe\m3-depth-sink-{}", std::process::id());
     let _sink = sink(&endpoint);
     let sub = client.subscribe(&endpoint).unwrap();
+    assert_tags(&sub.get("snapshot").get("records").a()[0], "host", &tags);
     assert_eq!(
         sub.get("snapshot").get("records").a()[0].get("id").s(),
         "deep"
@@ -1104,4 +1119,316 @@ fn native_proofs_keep_distinct_basis_and_internal_fingerprint_unpaired() {
         assert_eq!(call(&r, 2, replay).0, 1004);
     }
     println!("actual current-PID creation mismatch and actual OS87 absence have distinct committed native bases; exact wait basis covered by owned ended-handle controls; unrelated caller fingerprint removed and internal ID cannot repeat caller success");
+}
+
+#[test]
+fn imported_heads_validate_before_all_mutation_success_paths() {
+    let mut f = Fixture::new("import-validation", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let valid = reg(&r, "A", &me, "host", "{}", None).get("record").clone();
+    let mut original = parse(valid.get("last_request_fingerprint").s()).unwrap();
+    original.put("op_id", valid.get("last_op_id").clone());
+    original.put("deadline_ms", num(5000));
+    stop_registry(r);
+    let mut bus = f.bus();
+    for variant in 0..4 {
+        let mut invalid = valid.clone();
+        match variant {
+            0 => invalid.put("id", st("wrong")),
+            1 => invalid.put("state", st("invalid")),
+            2 => {
+                let mut entries = invalid.get("registrations").a().to_vec();
+                entries[0].put("kind", st("invalid"));
+                invalid.put("registrations", arr(entries));
+            }
+            _ => invalid.put(
+                "extra",
+                st("x".repeat(membus_agent_registry::MAX_FRAME - 2048)),
+            ),
+        };
+        replace(&mut bus, &f.ns, "A", invalid.encode().into_bytes());
+        let before = bus
+            .get(&f.ns, &format!("head/{}", hex("A")), "before-invalid", d())
+            .unwrap()
+            .unwrap();
+        let r = f.registry();
+        assert_eq!(
+            call(&r, 2, original.clone()).0,
+            1004,
+            "persisted retry variant {variant}"
+        );
+        let mut noop = original.clone();
+        noop.put("op_id", st(format!("noop-{variant}")));
+        assert_eq!(call(&r, 2, noop).0, 1004, "unchanged variant {variant}");
+        let mut end = req("unregister");
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(me.pid)),
+            ("creation_filetime", num(me.created)),
+            ("registration_id", st("host")),
+            ("op_id", st(format!("end-{variant}"))),
+        ] {
+            end.put(k, v);
+        }
+        assert_eq!(call(&r, 3, end).0, 1004);
+        assert_eq!(health(&r).get("logical_persisted_bytes").n(), Some(0));
+        assert_eq!(health(&r).get("records").n(), Some(0));
+        let after = bus
+            .get(&f.ns, &format!("head/{}", hex("A")), "after-invalid", d())
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.bytes, before.bytes);
+        stop_registry(r);
+    }
+    let mut invalid = valid.clone();
+    invalid.put("id", st("wrong-down"));
+    invalid.put("state", st("down"));
+    let mut entries = invalid.get("registrations").a().to_vec();
+    entries[0].put("state", st("down"));
+    invalid.put("registrations", arr(entries));
+    replace(&mut bus, &f.ns, "A", invalid.encode().into_bytes());
+    let r = f.registry();
+    let mut end = req("unregister");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("host")),
+        ("op_id", st("already-down-invalid")),
+    ] {
+        end.put(k, v);
+    }
+    assert_eq!(call(&r, 3, end).0, 1004);
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), Some(0));
+    stop_registry(r);
+    replace(&mut bus, &f.ns, "A", valid.encode().into_bytes());
+    let r = f.registry();
+    assert_eq!(okay(&r, 2, original.clone()).get("revision").n(), Some(1));
+    let mut noop = original.clone();
+    noop.put("op_id", st("valid-noop"));
+    assert_eq!(okay(&r, 2, noop).get("revision").n(), Some(1));
+    let mut mismatch = original.clone();
+    mismatch.put("tags_bytes", st("{\"changed\":true}"));
+    assert_eq!(call(&r, 2, mismatch).0, 14);
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), Some(0));
+    let mut end = req("unregister");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("host")),
+        ("op_id", st("valid-end")),
+    ] {
+        end.put(k, v);
+    }
+    assert_eq!(okay(&r, 3, end.clone()).get("revision").n(), Some(2));
+    stop_registry(r);
+    let r = f.registry();
+    end.put("op_id", st("valid-down-noop"));
+    assert_eq!(okay(&r, 3, end.clone()).get("revision").n(), Some(2));
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), Some(0));
+    end.put("id", st("missing"));
+    end.put("op_id", st("missing-neighbor"));
+    assert_eq!(call(&r, 3, end).0, 1001);
+    stop_registry(r);
+    replace(&mut bus, &f.ns, "A", b"{".to_vec());
+    let r = f.registry();
+    assert_eq!(call(&r, 2, original.clone()).0, 1004);
+    stop_registry(r);
+    f.server.take();
+    let r = f.registry();
+    original.put("deadline_ms", num(50));
+    assert_ne!(call(&r, 2, original).0, 0);
+    println!("cold imported wrong-ID/state/contribution/unrepresentable heads refuse1004 before retry/no-op/already-down success; heads unchanged and zero logical writes; valid retry/no-op/down, absent, malformed, unavailable and fingerprint-mismatch neighbors remain distinct");
+}
+
+#[test]
+fn same_id_kind_changes_publish_instead_of_false_noop() {
+    let f = Fixture::new("kind-switch", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let make = |op: &str, opid: &str, revision: Option<u64>| {
+        let mut q = req(op);
+        for (k, v) in [
+            ("id", st("A")),
+            ("pid", num(me.pid)),
+            ("creation_filetime", num(me.created)),
+            ("registration_id", st("R")),
+            ("tags_bytes", st("{}")),
+            ("op_id", st(opid)),
+        ] {
+            q.put(k, v);
+        }
+        if let Some(v) = revision {
+            q.put("expected_revision", num(v));
+        }
+        q
+    };
+    assert_eq!(
+        okay(&r, 4, make("register_launcher", "launcher", None))
+            .get("revision")
+            .n(),
+        Some(1)
+    );
+    assert_eq!(call(&r, 2, make("register", "missing-rev", None)).0, 12);
+    assert_eq!(call(&r, 2, make("register", "stale-rev", Some(0))).0, 12);
+    for (op, code, revision, kind, state, up) in [
+        ("register", 2, 2, "host", "up", 1),
+        ("register_launcher", 4, 3, "launcher", "pending", 0),
+    ] {
+        let answer = okay(
+            &r,
+            code,
+            make(op, &format!("switch-{revision}"), Some(revision - 1)),
+        );
+        assert_eq!(answer.get("revision").n(), Some(revision));
+        assert_eq!(
+            answer.get("record").get("registrations").a()[0]
+                .get("kind")
+                .s(),
+            kind
+        );
+        assert_eq!(answer.get("record").get("state").s(), state);
+        let fresh = get(&r, "A");
+        assert_eq!(fresh.get("record"), answer.get("record"));
+        assert_eq!(okay(&r, 9, req("counts")).get("up").n(), Some(up));
+        assert_eq!(
+            okay(
+                &r,
+                code,
+                make(op, &format!("noop-{revision}"), Some(revision))
+            )
+            .get("revision")
+            .n(),
+            Some(revision)
+        );
+    }
+    reg(&r, "A", &me, "distinct-host", "{}", None);
+    let record = get(&r, "A");
+    assert_eq!(record.get("record").get("revision").n(), Some(4));
+    assert_eq!(record.get("record").get("registrations").a().len(), 2);
+    assert_eq!(okay(&r, 9, req("counts")).get("up").n(), Some(1));
+    println!("same contribution launcher→host→launcher changes commit revisions/kinds/state and M3 up membership; same-kind no-op and stale/missing revision/distinct-ID join preserved");
+}
+
+#[test]
+fn cold_refused_capture_is_not_restored_monitoring_until_capacity_returns() {
+    let mut f = Fixture::new("cold-capacity", &[]);
+    let r = f.registry();
+    let child = owned_child();
+    let p = Process::open(child.0.id(), None).unwrap();
+    let tags = format!("{{\"padding\":\"{}\"}}", "x".repeat(6000));
+    reg(&r, "A", &p, "host", &tags, None);
+    stop_registry(r);
+    f.server.take();
+    f.start(&["--snapshot-bytes", "8192"]);
+    let r = f.registry();
+    assert_eq!(call(&r, 8, req("list")).0, 22);
+    let h = health(&r);
+    assert_eq!(h.get("watcher_handles").n(), Some(0));
+    assert_eq!(h.get("pending_down_records").n(), Some(0));
+    assert_eq!(get(&r, "A").get("record").get("state").s(), "up");
+    assert_eq!(health(&r).get("watcher_handles").n(), Some(0));
+    drop(child);
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    assert_eq!(get(&r, "A").get("record").get("state").s(), "up");
+    assert_eq!(get(&r, "A").get("record").get("process_state").s(), "down");
+    stop_registry(r);
+    f.server.take();
+    f.start(&[]);
+    let r = f.registry();
+    okay(&r, 8, req("list"));
+    r.m3_test_tick();
+    assert_eq!(get(&r, "A").get("record").get("state").s(), "down");
+    let live = owned_child();
+    let lp = Process::open(live.0.id(), None).unwrap();
+    reg(&r, "B", &lp, "host", "{}", None);
+    stop_registry(r);
+    let r = f.registry();
+    okay(&r, 8, req("list"));
+    assert_eq!(health(&r).get("watcher_handles").n(), Some(1));
+    drop(live);
+    r.m3_test_tick();
+    assert_eq!(get(&r, "B").get("record").get("state").s(), "down");
+    assert_eq!(
+        get(&r, "B").get("record").get("down_basis").s(),
+        "kernel_wait_exact_identity"
+    );
+    println!("cold capture refusal22 leaves zero restored watchers/pending even after point GET; death remains committed-up/observed-down. Restored capacity admits reconstruction, reconciles existing death and reattaches live B before subsequent committed native down");
+}
+
+#[test]
+fn late_handoff_preserves_failed_cancel_and_never_resurrects_removed_token() {
+    let f = Fixture::new("late-handoff", &[]);
+    let r = f.registry();
+    let address = format!(r"\\.\pipe\m3-late-handoff-{}", std::process::id());
+    let service = address.clone();
+    let held = r.clone();
+    std::thread::spawn(move || {
+        let _ = transport::pipes(&service, held, 5000);
+    });
+    let mut bus = f.bus();
+    for refused in [true, false] {
+        let pause = Arc::new(AtomicBool::new(true));
+        let finalized = Arc::new(AtomicBool::new(false));
+        let cancel_refused = Arc::new(AtomicBool::new(refused));
+        let hold = pause.clone();
+        let done = finalized.clone();
+        let flag = cancel_refused.clone();
+        r.set_m3_test_hook(Arc::new(move |phase| {
+            if phase == "after_subscription_reply_write" {
+                while hold.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if phase == "after_subscription_handoff" {
+                done.store(true, Ordering::SeqCst);
+            }
+            if phase == "before_cancel" && flag.load(Ordering::SeqCst) {
+                return Err(1003);
+            }
+            Ok(())
+        }));
+        let endpoint = format!(r"\\.\pipe\m3-late-sink-{}-{refused}", std::process::id());
+        let _sink = sink(&endpoint);
+        let mut first = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
+        let sub = first.subscribe(&endpoint).unwrap();
+        let token = token(&sub);
+        let mut other = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
+        let mut q = req("unsubscribe");
+        q.put("subscription", sub.get("subscription").clone());
+        let cancellation = other.exchange(11, &q);
+        assert_eq!(cancellation.is_err(), refused);
+        if refused {
+            assert_eq!(health(&r).get("subscription_cleanup_owed").n(), Some(1));
+        } else {
+            assert!(r.m3_test_tokens().is_empty());
+        }
+        pause.store(false, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !finalized.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if refused {
+            assert_eq!(health(&r).get("subscription_cleanup_owed").n(), Some(1));
+            assert!(
+                bus.subscription_status(&f.ns, &token, "cancel-still-active", d())
+                    .unwrap()
+                    .active
+            );
+            cancel_refused.store(false, Ordering::SeqCst);
+            r.m3_test_tick();
+        }
+        assert!(r.m3_test_tokens().is_empty());
+        assert!(
+            !bus.subscription_status(&f.ns, &token, "cancel-final-inactive", d())
+                .unwrap()
+                .active
+        );
+    }
+    println!("explicit pause AFTER reply write BEFORE finalization lets other connection cancel; refused cancellation retains Cleanup after late sent(), succeeds later; successful cancellation stays removed and is not resurrected. Prior ordinary-timer and successful handoff controls retained");
 }

@@ -179,8 +179,11 @@ impl SubscriptionReply {
             .subscriptions
             .get_mut(&self.token)
         {
-            *owner = m3::SubscriptionOwner::HandedOff;
+            if *owner == m3::SubscriptionOwner::InFlight {
+                *owner = m3::SubscriptionOwner::HandedOff;
+            }
         }
+        let _ = self.registry.m3_seam("after_subscription_handoff");
     }
 }
 impl Drop for SubscriptionReply {
@@ -199,6 +202,11 @@ impl Registry {
     pub fn m3_reply_ready(&self) -> std::io::Result<()> {
         self.m3_seam("before_subscription_reply")
             .map_err(|_| std::io::Error::other("subscription reply interrupted"))
+    }
+    #[doc(hidden)]
+    pub fn m3_reply_written(&self) -> std::io::Result<()> {
+        self.m3_seam("after_subscription_reply_write")
+            .map_err(|_| std::io::Error::other("subscription handoff interrupted"))
     }
     fn m3_seam(&self, phase: &str) -> Result<(), u16> {
         #[cfg(feature = "m3-test-hooks")]
@@ -287,7 +295,9 @@ impl Registry {
         r
     }
     fn load(&self, s: &mut State, id: &str, timeout: u32) -> Result<(), u16> {
-        if s.records.contains_key(id) {
+        if let Some((_, record)) = s.records.get(id) {
+            m3::validate(id, record)?;
+            m3::representation(id, &self.namespace, record).map_err(|_| 1004u16)?;
             return Ok(());
         }
         let mut kv = backend::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
@@ -297,6 +307,8 @@ impl Registry {
         {
             let raw = std::str::from_utf8(&bytes).map_err(|_| 1004u16)?;
             let record = json::parse_record(raw).map_err(|_| 1004u16)?;
+            m3::validate(id, &record)?;
+            m3::representation(id, &self.namespace, &record).map_err(|_| 1004u16)?;
             if s.records.len() >= 2000
                 || s.records
                     .values()
@@ -474,10 +486,18 @@ impl Registry {
                             ("achieved_ack", st("os")),
                         ]));
                     }
-                    if let Ok(raw) = std::str::from_utf8(&data) {
-                        if let Ok(current) = json::parse_record(raw) {
-                            s.records.insert(id.to_string(), (v, current));
-                        }
+                    let imported = std::str::from_utf8(&data)
+                        .ok()
+                        .and_then(|raw| json::parse_record(raw).ok())
+                        .filter(|current| {
+                            m3::validate(id, current).is_ok()
+                                && m3::representation(id, &self.namespace, current).is_ok()
+                        });
+                    if let Some(current) = imported {
+                        s.records.insert(id.to_string(), (v, current));
+                    } else {
+                        s.records.remove(id);
+                        return Err(1004);
                     }
                 } else {
                     s.records.remove(id);
@@ -1028,6 +1048,12 @@ impl Registry {
                 .find(|x| x.get("registration_id").s() == registration)
             {
                 if ident(old.get("process")) == identity
+                    && old.get("kind").s()
+                        == if op == "register_launcher" {
+                            "launcher"
+                        } else {
+                            "host"
+                        }
                     && old.get("tags_bytes").s() == tags
                     && old.get("state").s() == "up"
                     && old.get("socket") == &socket
@@ -1080,7 +1106,13 @@ impl Registry {
                 ),
             ]));
             put(&mut record, "registrations", arr(contributions));
-            if op == "register" || record.get("state").s() != "up" {
+            if op == "register"
+                || !record
+                    .get("registrations")
+                    .a()
+                    .iter()
+                    .any(|v| v.get("kind").s() == "host" && v.get("state").s() == "up")
+            {
                 put(
                     &mut record,
                     "process",
