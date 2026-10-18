@@ -3,6 +3,7 @@ pub mod client;
 pub mod json;
 mod m3;
 pub mod native;
+mod pending;
 mod pipe_io;
 use json::{arr, num, obj, parse, st, J};
 use native::Process;
@@ -143,6 +144,8 @@ struct State {
     records: HashMap<String, (u64, J)>,
     watch: HashMap<(u32, u64), Watch>,
     pending_down: HashMap<(u32, u64), Vec<String>>,
+    pending_basis: HashMap<((u32, u64), String), &'static str>,
+    pending_attempts: HashMap<((u32, u64), String), pending::Publication>,
     dedup: HashMap<String, Saved>,
     logical_bytes: u64,
     closed_handles: u64,
@@ -157,7 +160,46 @@ pub struct Registry {
     state: Mutex<State>,
     pub epoch: u64,
 }
+/// Owns a known token until the transport completes its reply write.
+/// A completed write is not proof of receipt or semantic uptake.
+pub struct SubscriptionReply {
+    registry: Arc<Registry>,
+    token: [u8; 16],
+    sent: bool,
+}
+impl SubscriptionReply {
+    pub fn sent(mut self) {
+        self.sent = true;
+        if let Some(owner) = self
+            .registry
+            .state
+            .lock()
+            .unwrap()
+            .m3
+            .subscriptions
+            .get_mut(&self.token)
+        {
+            *owner = m3::SubscriptionOwner::HandedOff;
+        }
+    }
+}
+impl Drop for SubscriptionReply {
+    fn drop(&mut self) {
+        if !self.sent {
+            let mut s = self.registry.state.lock().unwrap();
+            if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
+                *owner = m3::SubscriptionOwner::Cleanup;
+                s.m3.cleanup_after = Instant::now();
+            }
+        }
+    }
+}
 impl Registry {
+    #[doc(hidden)]
+    pub fn m3_reply_ready(&self) -> std::io::Result<()> {
+        self.m3_seam("before_subscription_reply")
+            .map_err(|_| std::io::Error::other("subscription reply interrupted"))
+    }
     fn m3_seam(&self, phase: &str) -> Result<(), u16> {
         #[cfg(feature = "m3-test-hooks")]
         {
@@ -193,6 +235,22 @@ impl Registry {
             .copied()
             .collect()
     }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_evict(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.records.remove(id);
+        s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
+    }
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn m3_test_attempts(&self) -> Vec<J> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_attempts
+            .values()
+            .map(|p| p.evidence())
+            .collect()
+    }
     pub fn new(kv_pipe: String, namespace: String) -> Arc<Self> {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -209,6 +267,8 @@ impl Registry {
                 records: HashMap::new(),
                 watch: HashMap::new(),
                 pending_down: HashMap::new(),
+                pending_basis: HashMap::new(),
+                pending_attempts: HashMap::new(),
                 dedup: HashMap::new(),
                 logical_bytes: 0,
                 closed_handles: 0,
@@ -236,7 +296,7 @@ impl Registry {
             .map_err(kv_code)?
         {
             let raw = std::str::from_utf8(&bytes).map_err(|_| 1004u16)?;
-            let record = parse(raw).map_err(|_| 1004u16)?;
+            let record = json::parse_record(raw).map_err(|_| 1004u16)?;
             if s.records.len() >= 2000
                 || s.records
                     .values()
@@ -251,47 +311,69 @@ impl Registry {
         }
         Ok(())
     }
-    fn commit(
+    fn prepare_record(
         &self,
-        s: &mut State,
+        s: &State,
         id: &str,
         mut record: J,
         kind: &str,
         opid: &str,
-        timeout: u32,
+        internal: bool,
     ) -> Result<J, u16> {
         let revision = s
             .records
             .get(id)
-            .map(|(_, r)| number(r, "revision") + 1)
-            .unwrap_or(1);
-        put(&mut record, "revision", num(revision));
-        put(&mut record, "epoch", num(self.epoch));
-        put(
-            &mut record,
+            .map(|(_, r)| number(r, "revision"))
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(7u16)?;
+        record.put("revision", num(revision));
+        record.put("epoch", num(self.epoch));
+        record.put(
             "event",
             obj(vec![
                 ("kind", st(kind)),
-                ("delivery", st("persisted_record; membus signals deferred")),
+                (
+                    "delivery",
+                    st("committed_head_hint; socket_delivery_not_receipt"),
+                ),
                 ("revision", num(revision)),
             ]),
         );
-        put(&mut record, "last_op_id", st(opid));
-        let bytes = record.encode();
-        if bytes.len() > MAX_FRAME - 128
-            || s.logical_bytes + 2 * bytes.len() as u64 > 128 * 1024 * 1024
+        record.put("last_op_id", st(opid));
+        if internal {
+            if let J::Obj(ref mut fields) = record {
+                fields.remove("last_request_fingerprint");
+            }
+        }
+        m3::validate(id, &record)?;
+        m3::representation(id, &self.namespace, &record)?;
+        let size = record.encode().len();
+        let retained: usize = s
+            .records
+            .iter()
+            .filter(|(name, _)| name.as_str() != id)
+            .map(|(_, (_, r))| r.encode().len())
+            .sum();
+        if retained + size > 32 * 1024 * 1024
+            || s.logical_bytes + 2 * size as u64 > 128 * 1024 * 1024
         {
             return Err(7);
         }
-        let cached: usize = s
-            .records
-            .iter()
-            .filter(|(k, _)| k.as_str() != id)
-            .map(|(_, (_, v))| v.encode().len())
-            .sum();
-        if cached + bytes.len() > 32 * 1024 * 1024 {
-            return Err(7);
-        }
+        Ok(record)
+    }
+    fn commit(
+        &self,
+        s: &mut State,
+        id: &str,
+        record: J,
+        kind: &str,
+        opid: &str,
+        timeout: u32,
+    ) -> Result<J, u16> {
+        let record = self.prepare_record(s, id, record, kind, opid, false)?;
+        let revision = number(&record, "revision");
+        let bytes = record.encode();
         let until = Instant::now() + Duration::from_millis(timeout as u64);
         let remaining = || -> Result<u32, u16> {
             let n = until.saturating_duration_since(Instant::now()).as_millis();
@@ -312,6 +394,23 @@ impl Registry {
             revision,
             digest.finish()
         );
+        // The shared encoder checks both complete requests before either write.
+        kv.prepare_cas(
+            &self.namespace,
+            &envelope,
+            bytes.as_bytes(),
+            0,
+            &format!("{opid}:envelope"),
+        )
+        .map_err(|_| 7u16)?;
+        kv.prepare_cas(
+            &self.namespace,
+            &format!("head/{}", key(id)),
+            bytes.as_bytes(),
+            s.records.get(id).map(|(v, _)| *v).unwrap_or(0),
+            &format!("{opid}:head"),
+        )
+        .map_err(|_| 7u16)?;
         let existing = kv
             .get(&self.namespace, &envelope, remaining()?)
             .map_err(kv_code)?;
@@ -376,7 +475,7 @@ impl Registry {
                         ]));
                     }
                     if let Ok(raw) = std::str::from_utf8(&data) {
-                        if let Ok(current) = parse(raw) {
+                        if let Ok(current) = json::parse_record(raw) {
                             s.records.insert(id.to_string(), (v, current));
                         }
                     }
@@ -440,7 +539,15 @@ impl Registry {
             let ids = watcher.ids.clone();
             drop(watcher);
             s.closed_handles += 1;
-            s.pending_down.insert(identity, ids);
+            for id in &ids {
+                s.pending_basis
+                    .entry((identity, id.clone()))
+                    .or_insert("kernel_wait_exact_identity");
+            }
+            let pending = s.pending_down.entry(identity).or_default();
+            pending.extend(ids);
+            pending.sort();
+            pending.dedup();
         }
         if Instant::now() < s.retry_after {
             return;
@@ -456,59 +563,18 @@ impl Registry {
             ids.sort();
             ids.dedup();
             for id in ids {
-                let Some((_, record)) = s.records.get(&id) else {
-                    continue;
-                };
-                let mut next = record.clone();
-                let mut values = next.get("registrations").a().to_vec();
-                let mut matched = false;
-                for r in &mut values {
-                    if ident(r.get("process")) == identity && r.get("state").s() == "up" {
-                        put(r, "state", st("down"));
-                        put(r, "down_basis", st("kernel_wait_exact_identity"));
-                        matched = true;
+                match self.discharge(&mut s, identity, &id) {
+                    Ok(pending::Progress::Complete) => {
+                        s.pending_basis.remove(&(identity, id));
                     }
-                }
-                if !matched {
-                    continue;
-                }
-                put(&mut next, "registrations", arr(values));
-                if ident(record.get("process")) == identity {
-                    put(&mut next, "state", st("down"));
-                    put(&mut next, "process_state", st("down"));
-                    put(&mut next, "down_basis", st("kernel_wait_exact_identity"));
-                }
-                let opid = format!(
-                    "kernel-down:{}:{}:{}:{}",
-                    identity.0,
-                    identity.1,
-                    number(&next, "generation"),
-                    key(&id)
-                );
-                let event_kind = if ident(record.get("process")) == identity
-                    && record.get("state").s() != "pending"
-                {
-                    "agent-down"
-                } else {
-                    "registration-down"
-                };
-                if let Err(code) = self
-                    .m3_seam(&format!("before_down:{id}"))
-                    .and_then(|_| self.commit(&mut s, &id, next, event_kind, &opid, 500))
-                {
-                    s.m3.down_error = code;
-                    let reconciled =
-                        self.fresh_head(&mut s, &id, Instant::now() + Duration::from_millis(250));
-                    let completed = reconciled.is_ok()
-                        && s.records.get(&id).is_none_or(|(_, r)| {
-                            !r.get("registrations").a().iter().any(|v| {
-                                ident(v.get("process")) == identity && v.get("state").s() == "up"
-                            })
-                        });
-                    if !completed {
+                    Ok(pending::Progress::Rebase) => {
                         unresolved.push(id);
                     }
-                    s.retry_after = Instant::now() + Duration::from_secs(1);
+                    Ok(pending::Progress::Pending(code)) | Err(code) => {
+                        s.m3.down_error = code;
+                        unresolved.push(id);
+                        s.retry_after = Instant::now() + Duration::from_secs(1);
+                    }
                 }
             }
             if unresolved.is_empty() {
@@ -517,8 +583,35 @@ impl Registry {
                 s.pending_down.insert(identity, unresolved);
             }
         }
+        let active: std::collections::HashSet<_> = s
+            .pending_down
+            .iter()
+            .flat_map(|(identity, ids)| ids.iter().map(move |id| (*identity, id.clone())))
+            .collect();
+        s.pending_attempts.retain(|key, _| active.contains(key));
+        s.pending_basis.retain(|key, _| active.contains(key));
     }
     pub fn dispatch(&self, opcode: u8, raw: &[u8]) -> (u16, J) {
+        self.dispatch_inner(opcode, raw, false)
+    }
+    pub fn dispatch_for_transport(
+        self: &Arc<Self>,
+        opcode: u8,
+        raw: &[u8],
+    ) -> (u16, J, Option<SubscriptionReply>) {
+        let (code, value) = self.dispatch_inner(opcode, raw, true);
+        let guard = if opcode == 10 && code == 0 {
+            m3::reply_token(&value).ok().map(|token| SubscriptionReply {
+                registry: self.clone(),
+                token,
+                sent: false,
+            })
+        } else {
+            None
+        };
+        (code, value, guard)
+    }
+    fn dispatch_inner(&self, opcode: u8, raw: &[u8], transport: bool) -> (u16, J) {
         let started = Instant::now();
         let mut request = match std::str::from_utf8(raw).ok().and_then(|x| parse(x).ok()) {
             Some(J::Obj(o)) => J::Obj(o),
@@ -629,6 +722,14 @@ impl Registry {
                     ),
                     ("last_down_error", num(s.m3.down_error)),
                     (
+                        "pending_publication_attempts",
+                        num(s.pending_attempts.len()),
+                    ),
+                    (
+                        "pending_publication_bytes",
+                        num(s.pending_attempts.values().map(|p| p.charge).sum::<usize>()),
+                    ),
+                    (
                         "tracked_subscriptions",
                         num(Self::subscription_health(&s).0),
                     ),
@@ -646,7 +747,12 @@ impl Registry {
                 &request,
                 started + Duration::from_millis(budget),
             ) {
-                Ok(v) => (0, v),
+                Ok(v) => {
+                    if opcode == 10 && transport {
+                        m3::arm_handoff(&mut s, &v);
+                    }
+                    (0, v)
+                }
                 Err(code) => error(code, "m3_unavailable_or_incomplete"),
             };
         }
@@ -678,7 +784,14 @@ impl Registry {
             }
             let mut answer = record.clone();
             let identity = ident(record.get("process"));
-            if identity.0 != 0 && record.get("down_basis").s() != "kernel_wait_exact_identity" {
+            if identity.0 != 0
+                && !matches!(
+                    record.get("down_basis").s(),
+                    "kernel_wait_exact_identity"
+                        | "kernel_creation_time_mismatch"
+                        | "kernel_process_absent"
+                )
+            {
                 let state = physical(identity);
                 put(&mut answer, "process_state", st(state));
             }

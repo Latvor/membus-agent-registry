@@ -127,9 +127,19 @@ pub fn arr(v: Vec<J>) -> J {
     J::Arr(v)
 }
 pub fn parse(s: &str) -> Result<J, String> {
+    parse_at(s, 64)
+}
+pub fn parse_record(s: &str) -> Result<J, String> {
+    parse_at(s, 67)
+}
+pub fn parse_response(s: &str) -> Result<J, String> {
+    parse_at(s, 70)
+}
+fn parse_at(s: &str, limit: usize) -> Result<J, String> {
     let mut p = P {
         b: s.as_bytes(),
         i: 0,
+        limit,
     };
     let v = p.value(0)?;
     p.ws();
@@ -146,6 +156,7 @@ pub fn member_bytes<'a>(s: &'a str, name: &str) -> Result<Option<&'a str>, Strin
     let mut p = P {
         b: s.as_bytes(),
         i: 0,
+        limit: 64,
     };
     p.ws();
     p.i += 1;
@@ -175,6 +186,7 @@ pub fn member_bytes<'a>(s: &'a str, name: &str) -> Result<Option<&'a str>, Strin
 struct P<'a> {
     b: &'a [u8],
     i: usize,
+    limit: usize,
 }
 impl P<'_> {
     fn ws(&mut self) {
@@ -183,7 +195,7 @@ impl P<'_> {
         }
     }
     fn value(&mut self, d: usize) -> Result<J, String> {
-        if d > 64 {
+        if d > self.limit {
             return Err("nesting limit".into());
         }
         self.ws();

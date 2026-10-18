@@ -1,7 +1,7 @@
 //! Reusable std-only Rust registry/1 client. One caller owns its connection.
 use crate::{
     frame,
-    json::{obj, parse, st, J},
+    json::{obj, st, J},
     pipe_io::Pipe,
     MAX_FRAME,
 };
@@ -211,8 +211,10 @@ impl Client {
             return Err(io::Error::other("association"));
         }
         let code = u16::from_le_bytes(body[13..15].try_into().unwrap());
-        let value = parse(std::str::from_utf8(&body[15..]).map_err(io::Error::other)?)
-            .map_err(io::Error::other)?;
+        let value = crate::json::parse_response(
+            std::str::from_utf8(&body[15..]).map_err(io::Error::other)?,
+        )
+        .map_err(io::Error::other)?;
         if code != 0 {
             return Err(io::Error::other(format!(
                 "registry_refusal:{code}:{}",

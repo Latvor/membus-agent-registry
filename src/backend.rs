@@ -1,7 +1,7 @@
 //! Registry storage policy above the shared resident KV1 client.
 //! IDs, UTC budgets and OS conditional publication remain owned by registry.
 use membus::{
-    client::{Ack, Client, Deadline, Error, MutationRequest, Options},
+    client::{Ack, Attempt, Client, Deadline, Error, MutationRequest, Options},
     pipe_io::Pipe,
 };
 use std::{
@@ -18,6 +18,33 @@ fn deadline(timeout: u32) -> Deadline {
     }
 }
 impl Kv {
+    pub fn epoch(&self) -> u64 {
+        self.client.negotiated().epoch
+    }
+    pub fn prepare_cas(
+        &self,
+        ns: &str,
+        key: &str,
+        value: &[u8],
+        expected: u64,
+        opid: &str,
+    ) -> Result<Attempt, Error> {
+        let request = MutationRequest {
+            operation_id: opid.into(),
+            namespace: ns.into(),
+            key: key.into(),
+            value: value.to_vec(),
+            ack: Ack::Os,
+            expected: Some(expected),
+        };
+        self.client.validate_mutation(&request)?;
+        self.client.prepare(request)
+    }
+    pub fn mutate(&mut self, attempt: &mut Attempt, timeout: u32) -> Result<u64, Error> {
+        self.client
+            .mutate(attempt, deadline(timeout))
+            .map(|v| v.version)
+    }
     pub fn connect(path: &str, timeout: u32) -> Result<Self, Error> {
         Client::connect_pipe(
             Path::new(path),

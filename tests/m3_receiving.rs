@@ -11,6 +11,7 @@ use membus_agent_registry::{
 };
 use std::{
     fs,
+    hash::{Hash, Hasher},
     io::Read,
     os::windows::{io::FromRawHandle, process::CommandExt},
     path::PathBuf,
@@ -71,6 +72,8 @@ fn reg(
     tags: &str,
     revision: Option<u64>,
 ) -> J {
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    tags.hash(&mut digest);
     let mut q = req("register");
     for (k, v) in [
         ("id", st(id)),
@@ -80,7 +83,10 @@ fn reg(
         ("tags_bytes", st(tags)),
         (
             "op_id",
-            st(format!("{id}-{registration}-{tags}-{revision:?}")),
+            st(format!(
+                "{id}-{registration}-{:016x}-{revision:?}",
+                digest.finish()
+            )),
         ),
     ] {
         q.put(k, v);
@@ -295,6 +301,14 @@ fn duplicate_death_and_partial_batch_discharge_once() {
     assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
     assert_eq!(get(&r, "B").get("record").get("revision").n(), Some(2));
     let a = get(&r, "A");
+    assert_eq!(a.get("record").get("registrations").a().len(), 2);
+    assert!(a
+        .get("record")
+        .get("registrations")
+        .a()
+        .iter()
+        .all(|v| v.get("state").s() == "down"));
+    assert!(a.get("record").get("last_request_fingerprint").is_null());
     assert!(a
         .get("record")
         .get("last_op_id")
@@ -681,4 +695,413 @@ fn retained_history_can_refuse_capture_with_one_current_head() {
     assert_eq!(health(&r).get("records").n(), Some(1));
     assert_eq!(health(&r).get("watcher_handles").n(), Some(1));
     println!("whole-namespace snapshot refusal observed with one current head; retained history unchanged");
+}
+
+fn owned_child() -> Owned {
+    Owned(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "child"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn interrupted_envelope_keeps_exact_attempt_until_validated_sibling_head() {
+    let f = Fixture::new("partial-envelope", &[]);
+    let r = f.registry();
+    let h = owned_child();
+    let l = owned_child();
+    let hp = Process::open(h.0.id(), None).unwrap();
+    let lp = Process::open(l.0.id(), None).unwrap();
+    let mut launcher = req("register_launcher");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(hp.pid)),
+        ("creation_filetime", num(hp.created)),
+        ("registration_id", st("H")),
+        ("tags_bytes", st("{}")),
+        ("op_id", st("launcher-H")),
+    ] {
+        launcher.put(k, v);
+    }
+    okay(&r, 4, launcher);
+    reg(&r, "A", &lp, "L", "{}", None);
+    stop_registry(r);
+    drop(h);
+    drop(l);
+    let r = f.registry();
+    let hold_h = Arc::new(AtomicBool::new(true));
+    let hold_l = Arc::new(AtomicBool::new(true));
+    let hh = hold_h.clone();
+    let hl = hold_l.clone();
+    let hpid = hp.pid;
+    let lpid = lp.pid;
+    r.set_m3_test_hook(Arc::new(move |phase| {
+        if (phase == format!("after_envelope:A:{hpid}") || phase == format!("before_head:A:{hpid}"))
+            && hh.load(Ordering::SeqCst)
+        {
+            return Err(6);
+        }
+        if phase == format!("before_down:A:{lpid}") && hl.load(Ordering::SeqCst) {
+            return Err(6);
+        }
+        Ok(())
+    }));
+    okay(&r, 8, req("list"));
+    r.m3_test_tick();
+    let original = r.m3_test_attempts();
+    assert_eq!(original.len(), 1);
+    let original = original[0].clone();
+    assert!(original.get("envelope_done").b());
+    assert!(!original.get("envelope_unknown").b());
+    assert!(!original.get("head_unknown").b());
+    assert_eq!(original.get("blocked").n(), Some(0));
+    let charged = health(&r).get("logical_persisted_bytes").n();
+    for _ in 0..3 {
+        r.m3_test_tick();
+        assert_eq!(r.m3_test_attempts()[0], original);
+        assert_eq!(health(&r).get("logical_persisted_bytes").n(), charged);
+    }
+    let mut bus = f.bus();
+    let envelope = bus
+        .get(
+            &f.ns,
+            original.get("envelope_key").s(),
+            "inspect-orphan",
+            d(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        envelope.bytes.len() as u64,
+        original.get("value_bytes").n().unwrap()
+    );
+    let orphan =
+        membus_agent_registry::json::parse_record(std::str::from_utf8(&envelope.bytes).unwrap())
+            .unwrap();
+    assert_eq!(orphan.get("revision").n(), Some(3));
+    assert_eq!(orphan.get("registrations").a()[0].get("state").s(), "down");
+    assert_eq!(orphan.get("registrations").a()[1].get("state").s(), "up");
+    hold_l.store(false, Ordering::SeqCst);
+    r.m3_test_tick();
+    let latest = get(&r, "A");
+    assert_eq!(latest.get("record").get("revision").n(), Some(3));
+    assert_eq!(
+        latest.get("record").get("registrations").a()[0]
+            .get("state")
+            .s(),
+        "up"
+    );
+    assert_eq!(
+        latest.get("record").get("registrations").a()[1]
+            .get("state")
+            .s(),
+        "down"
+    );
+    hold_h.store(false, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&r).get("pending_down_records").n() != Some(0) {
+        assert!(Instant::now() < until);
+        r.m3_test_tick();
+    }
+    let final_head = get(&r, "A");
+    let final_record = final_head.get("record");
+    assert_eq!(final_record.get("revision").n(), Some(4));
+    assert!(final_record
+        .get("registrations")
+        .a()
+        .iter()
+        .all(|v| v.get("state").s() == "down"));
+    assert_ne!(
+        format!("{}:head", final_record.get("last_op_id").s()),
+        original.get("head_id").s()
+    );
+    assert!(final_record.get("last_request_fingerprint").is_null());
+    assert!(!matches!(
+        health(&r).get("last_down_error").n(),
+        Some(13 | 14)
+    ));
+    let charged = health(&r).get("logical_persisted_bytes").n();
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), charged);
+    println!("actual OS envelope accepted, head interrupted by explicit barrier; exact IDs/base/bytes/epoch/charge retained on retries; sibling committed a validated newer base before distinct conditional rebase; both contributions down, no refusal13/14 or uncertain replay");
+}
+
+#[test]
+fn absent_cache_and_unavailable_store_retain_down_without_full_rebuild() {
+    let mut f = Fixture::new("missing-cache", &[]);
+    let r = f.registry();
+    let child = owned_child();
+    let p = Process::open(child.0.id(), None).unwrap();
+    let tags = format!("{{\"padding\":\"{}\"}}", "x".repeat(6000));
+    reg(&r, "A", &p, "H", &tags, None);
+    stop_registry(r);
+    drop(child);
+    let r = f.registry();
+    let hold = Arc::new(AtomicBool::new(true));
+    let flag = hold.clone();
+    r.set_m3_test_hook(Arc::new(move |phase| {
+        if phase == "before_down:A" && flag.load(Ordering::SeqCst) {
+            Err(6)
+        } else {
+            Ok(())
+        }
+    }));
+    okay(&r, 8, req("list"));
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(1));
+    r.m3_test_evict("A");
+    f.server.take();
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("records").n(), Some(0));
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(1));
+    assert_ne!(health(&r).get("last_down_error").n(), Some(0));
+    f.start(&["--snapshot-bytes", "8192"]);
+    assert_eq!(call(&r, 8, req("list")).0, 22);
+    hold.store(false, Ordering::SeqCst);
+    r.m3_test_tick();
+    assert_eq!(health(&r).get("pending_down_records").n(), Some(0));
+    let record = get(&r, "A");
+    assert_eq!(record.get("record").get("state").s(), "down");
+    assert_eq!(
+        record.get("record").get("down_basis").s(),
+        "kernel_wait_exact_identity"
+    );
+    assert_eq!(call(&r, 8, req("list")).0, 22);
+    println!("test-only cache eviction represents a cache gap; physical store stop made point read unavailable; responsibility survived. Restarted owned store refuses full snapshot22 from retained history while point GET and down publication settle queued identity");
+}
+
+#[test]
+fn accepted_depth_and_representation_cross_real_reply_wrappers() {
+    let f = Fixture::new("representation", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let address = format!(r"\\.\pipe\m3-depth-service-{}", std::process::id());
+    let service = address.clone();
+    let held = r.clone();
+    std::thread::spawn(move || {
+        let _ = transport::pipes(&service, held, 5000);
+    });
+    let mut client = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
+    let tags = format!("{{\"n\":{}0{}}}", "[".repeat(63), "]".repeat(63));
+    assert!(parse(&tags).is_ok());
+    let mut q = req("register");
+    for (k, v) in [
+        ("id", st("deep")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("host")),
+        ("tags_bytes", st(&tags)),
+        ("op_id", st("deep-64")),
+    ] {
+        q.put(k, v);
+    }
+    let registered = client.exchange(2, &q).unwrap();
+    assert_eq!(registered.get("revision").n(), Some(1));
+    let mut q = req("get");
+    q.put("id", st("deep"));
+    assert_eq!(
+        client
+            .exchange(5, &q)
+            .unwrap()
+            .get("record")
+            .get("revision")
+            .n(),
+        Some(1)
+    );
+    assert_eq!(
+        client
+            .exchange(8, &req("list"))
+            .unwrap()
+            .get("registered")
+            .n(),
+        Some(1)
+    );
+    let endpoint = format!(r"\\.\pipe\m3-depth-sink-{}", std::process::id());
+    let _sink = sink(&endpoint);
+    let sub = client.subscribe(&endpoint).unwrap();
+    assert_eq!(
+        sub.get("snapshot").get("records").a()[0].get("id").s(),
+        "deep"
+    );
+    let mut cancel = req("unsubscribe");
+    cancel.put("subscription", sub.get("subscription").clone());
+    client.exchange(11, &cancel).unwrap();
+    let bad = format!("{{\"n\":{}0{}}}", "[".repeat(64), "]".repeat(64));
+    assert!(parse(&bad).is_err());
+    let mut q = req("register");
+    for (k, v) in [
+        ("id", st("too-deep")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("host")),
+        ("tags_bytes", st(bad)),
+        ("op_id", st("deep-65")),
+    ] {
+        q.put(k, v);
+    }
+    assert_eq!(call(&r, 2, q).0, 3);
+    assert!(f
+        .bus()
+        .get(&f.ns, &format!("head/{}", hex("too-deep")), "no-head", d())
+        .unwrap()
+        .is_none());
+    let big = format!("{{\"blob\":\"{}\"}}", "x".repeat(60000));
+    reg(&r, "near", &me, "one", &big, None);
+    let before = get(&r, "near");
+    let mut q = req("register");
+    for (k, v) in [
+        ("id", st("near")),
+        ("pid", num(me.pid)),
+        ("creation_filetime", num(me.created)),
+        ("registration_id", st("two")),
+        ("tags_bytes", st(&big)),
+        ("op_id", st("oversize-second")),
+    ] {
+        q.put(k, v);
+    }
+    let charged = health(&r).get("logical_persisted_bytes").n();
+    assert_eq!(call(&r, 2, q).0, 7);
+    assert_eq!(get(&r, "near").get("kv_version"), before.get("kv_version"));
+    assert_eq!(health(&r).get("logical_persisted_bytes").n(), charged);
+    let mut incompatible = before.get("record").clone();
+    incompatible.put("id", st("old-oversized"));
+    incompatible.put("extra", st("x".repeat(120000)));
+    f.seed("old-oversized", &incompatible);
+    assert_eq!(call(&r, 8, req("list")).0, 1004);
+    println!("depth64 tag survives real register/get/list/subscribe response decoding;65 refused before head; second large contribution refused before value writes, original head retained; externally written incompatible head explicitly incomplete");
+}
+
+#[test]
+fn failed_transport_reply_retains_token_and_ordinary_timer_cancels() {
+    let f = Fixture::new("reply-guard", &[]);
+    let r = f.registry();
+    let address = format!(r"\\.\pipe\m3-reply-service-{}", std::process::id());
+    let service = address.clone();
+    let held = r.clone();
+    std::thread::spawn(move || {
+        let _ = transport::pipes(&service, held, 5000);
+    });
+    let block = Arc::new(AtomicBool::new(true));
+    let attempted = Arc::new(AtomicBool::new(false));
+    let flag = block.clone();
+    let seen = attempted.clone();
+    let weak = Arc::downgrade(&r);
+    r.set_m3_test_hook(Arc::new(move |phase| {
+        if phase == "before_subscription_reply" && flag.load(Ordering::SeqCst) {
+            let r = weak.upgrade().unwrap();
+            assert_eq!(health(&r).get("subscription_cleanup_owed").n(), Some(0));
+            return Err(16);
+        }
+        if phase == "before_cancel" && flag.load(Ordering::SeqCst) {
+            seen.store(true, Ordering::SeqCst);
+            return Err(1003);
+        }
+        Ok(())
+    }));
+    let endpoint = format!(r"\\.\pipe\m3-reply-sink-{}", std::process::id());
+    let _sink = sink(&endpoint);
+    let mut client = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
+    assert!(client.subscribe(&endpoint).is_err());
+    let token = r.m3_test_tokens()[0];
+    let mut bus = f.bus();
+    assert!(
+        bus.subscription_status(&f.ns, &token, "known-active", d())
+            .unwrap()
+            .active
+    );
+    assert_eq!(health(&r).get("subscription_cleanup_owed").n(), Some(1));
+    let until = Instant::now() + Duration::from_secs(7);
+    while !attempted.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        bus.subscription_status(&f.ns, &token, "refused-active", d())
+            .unwrap()
+            .active
+    );
+    block.store(false, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(8);
+    while health(&r).get("subscription_cleanup_owed").n() != Some(0) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut bus = f.bus(); // Prior idle connection can expire during the ordinary timer wait.
+    assert!(
+        !bus.subscription_status(&f.ns, &token, "ordinary-inactive", d())
+            .unwrap()
+            .active
+    );
+    let mut client = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
+    let sub = client.subscribe(&endpoint).unwrap();
+    assert_eq!(health(&r).get("subscription_cleanup_owed").n(), Some(0));
+    assert!(
+        bus.subscription_status(&f.ns, &self::token(&sub), "handed-off-active", d())
+            .unwrap()
+            .active
+    );
+    let mut q = req("unsubscribe");
+    q.put("subscription", sub.get("subscription").clone());
+    client.exchange(11, &q).unwrap();
+    println!("production serve reply interrupted after known token, in-flight ownership protected during write; guard schedules cleanup, first cancellation refused, ordinary five-second worker retry cancels while daemon lives. Successful write neighbor remains handed off; receipt remains unproved");
+}
+
+#[test]
+fn native_proofs_keep_distinct_basis_and_internal_fingerprint_unpaired() {
+    let f = Fixture::new("native-basis", &[]);
+    let r = f.registry();
+    let me = Process::open(std::process::id(), None).unwrap();
+    let base = reg(&r, "base", &me, "host", "{}", None)
+        .get("record")
+        .clone();
+    assert_eq!(
+        Process::open(u32::MAX, None).unwrap_err().raw_os_error(),
+        Some(87)
+    );
+    for (id, pid, created) in [
+        ("mismatch", me.pid, me.created - 1),
+        ("absent", u32::MAX, 1),
+    ] {
+        let mut record = base.clone();
+        record.put("id", st(id));
+        let identity = obj(vec![("pid", num(pid)), ("creation_filetime", num(created))]);
+        record.put("process", identity.clone());
+        let mut entry = record.get("registrations").a()[0].clone();
+        entry.put("process", identity);
+        record.put("registrations", arr(vec![entry]));
+        f.seed(id, &record);
+    }
+    okay(&r, 8, req("list"));
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        r.m3_test_tick();
+        if health(&r).get("pending_down_records").n() == Some(0) {
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    for (id, basis) in [
+        ("mismatch", "kernel_creation_time_mismatch"),
+        ("absent", "kernel_process_absent"),
+    ] {
+        let record = get(&r, id).get("record").clone();
+        assert_eq!(record.get("down_basis").s(), basis);
+        assert_eq!(
+            record.get("registrations").a()[0].get("down_basis").s(),
+            basis
+        );
+        assert!(record.get("last_request_fingerprint").is_null());
+        let mut replay = parse(base.get("last_request_fingerprint").s()).unwrap();
+        replay.put("id", st(id));
+        replay.put("op_id", record.get("last_op_id").clone());
+        replay.put("deadline_ms", num(5000));
+        assert_eq!(call(&r, 2, replay).0, 1004);
+    }
+    println!("actual current-PID creation mismatch and actual OS87 absence have distinct committed native bases; exact wait basis covered by owned ended-handle controls; unrelated caller fingerprint removed and internal ID cannot repeat caller success");
 }

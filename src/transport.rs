@@ -57,10 +57,10 @@ fn serve<S: Read + Write>(
         let minor = u16::from_le_bytes(b[2..4].try_into().unwrap());
         let op = b[4];
         let id = u64::from_le_bytes(b[5..13].try_into().unwrap());
-        let (code, payload) = if major != 1 || minor != 0 || (!hello && op != 1) {
-            (1, obj(vec![("error", st("incompatible_version"))]))
+        let (code, payload, handoff) = if major != 1 || minor != 0 || (!hello && op != 1) {
+            (1, obj(vec![("error", st("incompatible_version"))]), None)
         } else {
-            registry.dispatch(op, &b[13..])
+            registry.dispatch_for_transport(op, &b[13..])
         };
         if op == 1 && code == 0 {
             hello = true
@@ -69,7 +69,13 @@ fn serve<S: Read + Write>(
         if encoded.len() > MAX_FRAME + 4 {
             return Err(io::Error::other("reply bound"));
         }
+        if op == 10 && code == 0 {
+            registry.m3_reply_ready()?;
+        }
         stream.write_all(&encoded)?;
+        if let Some(guard) = handoff {
+            guard.sent();
+        }
     }
 }
 #[cfg(windows)]

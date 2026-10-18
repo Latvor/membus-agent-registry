@@ -11,6 +11,107 @@ const BYTES: usize = 16 * 1024 * 1024;
 const VIEW_BYTES: usize = 32 * 1024 * 1024;
 const VIEW_LIMIT: usize = 8;
 const VIEW_TTL: Duration = Duration::from_secs(30);
+/// Bound the actual promised wrappers plus worst later internal diagnostics.
+pub(super) fn representation(id: &str, namespace: &str, record: &J) -> Result<(), u16> {
+    if json::parse_record(&record.encode()).is_err() {
+        return Err(7);
+    }
+    fn widen(j: &mut J, k: &str, value: J) {
+        if j.get(k).encode().len() < value.encode().len() {
+            j.put(k, value);
+        }
+    }
+    let mut worst = record.clone();
+    for field in ["revision", "epoch", "generation"] {
+        widen(&mut worst, field, num(u64::MAX));
+    }
+    widen(&mut worst, "state", st("unknown"));
+    widen(&mut worst, "process_state", st("unknown"));
+    widen(
+        &mut worst,
+        "down_basis",
+        st("caller_reported; process lifetime independent"),
+    );
+    let internal = format!(
+        "kernel-down:{}:{}:{}:{}:{}:{}",
+        u64::MAX,
+        u32::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        key(id)
+    );
+    widen(
+        &mut worst,
+        "last_op_id",
+        st("w".repeat(internal.len().max(6 * 128))),
+    );
+    let mut event = worst.get("event").clone();
+    if !matches!(event, J::Obj(_)) {
+        event = obj(vec![]);
+    }
+    widen(&mut event, "kind", st("registration-down"));
+    widen(
+        &mut event,
+        "delivery",
+        st("committed_head_hint; socket_delivery_not_receipt"),
+    );
+    widen(&mut event, "revision", num(u64::MAX));
+    widen(&mut worst, "event", event);
+    let mut values = worst.get("registrations").a().to_vec();
+    for v in &mut values {
+        widen(v, "state", st("down"));
+        widen(v, "process_state", st("unknown"));
+        widen(v, "down_basis", st("kernel_creation_time_mismatch"));
+    }
+    worst.put("registrations", arr(values));
+    if worst.encode().len() > MAX_FRAME - 2048 {
+        return Err(7);
+    }
+    let query = obj(vec![
+        ("records", arr(vec![worst.clone()])),
+        ("snapshot", st(format!("{}-{}", u64::MAX, u64::MAX))),
+        (
+            "cursor",
+            st(format!("{}-{}:{}", u64::MAX, u64::MAX, u64::MAX)),
+        ),
+        ("complete", J::Bool(true)),
+        ("more", J::Bool(false)),
+        ("snapshot_unix_ms", num(u64::MAX)),
+        ("snapshot_age_ms", num(u128::MAX)),
+        ("epoch", num(u64::MAX)),
+        ("store_epoch", num(u64::MAX)),
+        ("registered", num(RECORDS)),
+        ("up", num(RECORDS)),
+        ("unknown", num(RECORDS)),
+        ("coverage", st("registered_only")),
+        ("machine_complete", J::Bool(false)),
+    ]);
+    let subscription = obj(vec![
+        ("subscription", st("f".repeat(32))),
+        ("store_epoch", num(u64::MAX)),
+        ("epoch", num(u64::MAX)),
+        ("snapshot_required", J::Bool(true)),
+        ("snapshot", query),
+        ("hint_protocol", st("membus.change/1")),
+        ("namespace", st(namespace)),
+        ("coverage", st("registered_only")),
+    ]);
+    let get = obj(vec![
+        ("record", worst),
+        ("epoch", num(u64::MAX)),
+        ("kv_version", num(u64::MAX)),
+        ("store_epoch", num(u64::MAX)),
+        ("coverage", st("registered_only")),
+    ]);
+    for body in [subscription, get] {
+        let encoded = body.encode();
+        if encoded.len() + 15 > MAX_FRAME || json::parse_response(&encoded).is_err() {
+            return Err(7);
+        }
+    }
+    Ok(())
+}
 
 struct View {
     at: Instant,
@@ -22,6 +123,21 @@ struct View {
     unknown: usize,
     store_epoch: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubscriptionOwner {
+    HandedOff,
+    InFlight,
+    Cleanup,
+}
+pub(super) fn reply_token(response: &J) -> Result<[u8; 16], u16> {
+    unhex(response.get("subscription").s())
+}
+pub(super) fn arm_handoff(s: &mut State, response: &J) {
+    if let Ok(token) = reply_token(response) {
+        s.m3.subscriptions
+            .insert(token, SubscriptionOwner::InFlight);
+    }
+}
 pub(super) struct Views {
     views: HashMap<String, View>,
     serial: u64,
@@ -30,7 +146,7 @@ pub(super) struct Views {
     pub refresh_after: Instant,
     pub store_epoch: u64,
     pub down_error: u16,
-    pub(super) subscriptions: HashMap<[u8; 16], bool>,
+    pub(super) subscriptions: HashMap<[u8; 16], SubscriptionOwner>,
     pub(super) cleanup_after: Instant,
 }
 impl Default for Views {
@@ -78,7 +194,7 @@ fn unhex(s: &str) -> Result<[u8; 16], u16> {
     }
     Ok(out)
 }
-fn validate(id: &str, record: &J) -> Result<(), u16> {
+pub(super) fn validate(id: &str, record: &J) -> Result<(), u16> {
     if id.is_empty()
         || id.len() > 384
         || record.get("id").s() != id
@@ -136,10 +252,12 @@ fn heads(pipe: &str, ns: &str, until: Instant) -> Result<(u64, HashMap<String, (
                 if result.len() >= RECORDS || bytes > BYTES || k <= previous {
                     return Err(1004);
                 }
-                let record = parse(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?)
-                    .map_err(|_| 1004u16)?;
+                let record =
+                    json::parse_record(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?)
+                        .map_err(|_| 1004u16)?;
                 let id = record.get("id").s().to_owned();
                 validate(&id, &record)?;
+                representation(&id, ns, &record).map_err(|_| 1004u16)?;
                 if k != format!("head/{}", key(&id)) || result.contains_key(&id) {
                     return Err(1004);
                 }
@@ -201,10 +319,22 @@ impl Registry {
                     Ok(p) if p.created == identity.1 && matches!(p.ended(), Ok(false)) => {
                         live.push((id.clone(), p))
                     }
-                    Ok(p) if p.created != identity.1 || matches!(p.ended(), Ok(true)) => {
+                    Ok(p) if p.created != identity.1 => {
+                        s.pending_basis
+                            .entry((identity, id.clone()))
+                            .or_insert("kernel_creation_time_mismatch");
+                        dead.entry(identity).or_default().push(id.clone());
+                    }
+                    Ok(p) if matches!(p.ended(), Ok(true)) => {
+                        s.pending_basis
+                            .entry((identity, id.clone()))
+                            .or_insert("kernel_wait_exact_identity");
                         dead.entry(identity).or_default().push(id.clone());
                     }
                     Err(e) if e.raw_os_error() == Some(87) => {
+                        s.pending_basis
+                            .entry((identity, id.clone()))
+                            .or_insert("kernel_process_absent");
                         dead.entry(identity).or_default().push(id.clone());
                     }
                     _ => {} // unknown never becomes a down mutation
@@ -245,9 +375,10 @@ impl Registry {
             if v.bytes.len() > MAX_FRAME - 128 {
                 return Err(1004);
             }
-            let r =
-                parse(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?).map_err(|_| 1004u16)?;
+            let r = json::parse_record(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?)
+                .map_err(|_| 1004u16)?;
             validate(id, &r)?;
+            representation(id, &self.namespace, &r).map_err(|_| 1004u16)?;
             let retained: usize = s
                 .records
                 .iter()
@@ -274,7 +405,7 @@ impl Registry {
         let owed: Vec<_> =
             s.m3.subscriptions
                 .iter()
-                .filter(|(_, owed)| **owed)
+                .filter(|(_, owner)| **owner == SubscriptionOwner::Cleanup)
                 .map(|(t, _)| *t)
                 .collect();
         if owed.is_empty() {
@@ -309,7 +440,10 @@ impl Registry {
     pub(super) fn subscription_health(s: &State) -> (usize, usize) {
         (
             s.m3.subscriptions.len(),
-            s.m3.subscriptions.values().filter(|v| **v).count(),
+            s.m3.subscriptions
+                .values()
+                .filter(|v| **v == SubscriptionOwner::Cleanup)
+                .count(),
         )
     }
     pub(super) fn m3_dispatch(
@@ -330,7 +464,7 @@ impl Registry {
             if opcode == 11 {
                 let token = unhex(request.get("subscription").s())?;
                 if let Some(owed) = s.m3.subscriptions.get_mut(&token) {
-                    *owed = true;
+                    *owed = SubscriptionOwner::Cleanup;
                 }
                 self.m3_seam("before_cancel")?;
                 c.unsubscribe(&self.namespace, &token, "registry-unsubscribe", d(until)?)
@@ -347,7 +481,8 @@ impl Registry {
                     d(until)?,
                 )
                 .map_err(kv_code)?;
-            s.m3.subscriptions.insert(sub.token, true);
+            s.m3.subscriptions
+                .insert(sub.token, SubscriptionOwner::Cleanup);
             // This order matters. The caller already owns/listens on the endpoint;
             // notifications between subscribe and this snapshot must be buffered.
             let snapshot = self
@@ -362,7 +497,8 @@ impl Registry {
                 });
             match snapshot {
                 Ok(snapshot) => {
-                    s.m3.subscriptions.insert(sub.token, false);
+                    s.m3.subscriptions
+                        .insert(sub.token, SubscriptionOwner::HandedOff);
                     Ok(obj(vec![
                         ("subscription", st(hex(&sub.token))),
                         ("store_epoch", num(c.negotiated().epoch)),
