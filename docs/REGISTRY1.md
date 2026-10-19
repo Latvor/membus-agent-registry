@@ -180,7 +180,7 @@ owner's correction and discriminating control. Source and owned receiving
 do not establish installed/default adoption. Compatible store release, explicit
 SDK/adopter joins, capacity and caller enrollment/reconciliation remain required.
 
-Basis: PLAN.md at eba28f1, lane83 eco390–391, fleet prior work at
-7d9033c history/fleet_r11/src/fleet.mjs:10–28. Design record SHA256
-074d22267522e57ad4ed32e1d95aef64833358a41fc9908e1bf958d99d2ffcb6;
-store survey SHA256 b128d2588930d54819fceae4047299e4591535763f7048d89c4cf31a9fcfd10f.
+Implementation references: [registry core and wire framing](../src/lib.rs),
+[committed-head queries and subscriptions](../src/m3.rs), and the
+[Rust client](../src/client.rs). These describe the built source; the operating
+and adoption limits above remain separate.
