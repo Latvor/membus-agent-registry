@@ -14,6 +14,152 @@ use std::{
 trait Connection: Read + Write {
     fn timeout(&mut self, ms: u32) -> io::Result<()>;
 }
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    enum Event {
+        Bytes(VecDeque<u8>),
+        Error(io::ErrorKind),
+    }
+    struct Scripted {
+        events: VecDeque<Event>,
+        sent: Rc<RefCell<Vec<u8>>>,
+        fail_write: bool,
+    }
+    impl Connection for Scripted {
+        fn timeout(&mut self, _: u32) -> io::Result<()> { Ok(()) }
+    }
+    impl Read for Scripted {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.events.front_mut() {
+                Some(Event::Error(_)) => {
+                    let Some(Event::Error(kind)) = self.events.pop_front() else { unreachable!() };
+                    Err(io::Error::new(kind, "A scripted read failure"))
+                }
+                Some(Event::Bytes(bytes)) => {
+                    let n = out.len().min(bytes.len());
+                    for slot in &mut out[..n] { *slot = bytes.pop_front().unwrap(); }
+                    if bytes.is_empty() { self.events.pop_front(); }
+                    Ok(n)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+    impl Write for Scripted {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                let mut sent = self.sent.borrow_mut();
+                if sent.is_empty() {
+                    sent.extend_from_slice(&bytes[..3]);
+                    return Ok(3);
+                }
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "A scripted write failure"));
+            }
+            self.sent.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    fn bytes(value: &[u8]) -> Event { Event::Bytes(value.iter().copied().collect()) }
+    fn response(op: u8, rid: u64, code: u16, value: &[u8]) -> Vec<u8> {
+        let mut body = code.to_le_bytes().to_vec();
+        body.extend_from_slice(value);
+        frame(op | 128, rid, &body)
+    }
+    fn peer(events: Vec<Event>, fail_write: bool) -> (Client, Rc<RefCell<Vec<u8>>>) {
+        let sent = Rc::new(RefCell::new(vec![]));
+        let stream: Box<dyn Connection> = Box::new(Scripted {
+            events: events.into(), sent: sent.clone(), fail_write,
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        let timeout_ms: u32 = 5000;
+        // Constructor fields follow the production connect initializer.
+        let client = Client {
+            stream: Bounded { inner: stream, until },
+            request: 0,
+            timeout_ms: timeout_ms.max(1),
+            unusable: false,
+        };
+        (client, sent)
+    }
+    fn request() -> J { obj(vec![("op", st("register")), ("op_id", st("A"))]) }
+    fn no_followup(client: &mut Client, sent: &Rc<RefCell<Vec<u8>>>) {
+        let before = sent.borrow().clone();
+        let error = client.exchange(3, &obj(vec![("op", st("unregister")), ("op_id", st("B"))])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(error.to_string().contains("unusable"));
+        assert_eq!(*sent.borrow(), before, "B wrote bytes");
+        assert_eq!(client.request, 1, "B allocated a request ID");
+    }
+    #[test]
+    fn partial_header_timeout_prevents_b() {
+        let wire = response(2, 1, 0, br#"{"result":"A"}"#);
+        let (mut c, sent) = peer(vec![bytes(&wire[..2]), Event::Error(io::ErrorKind::TimedOut), bytes(&wire[2..])], false);
+        let error = c.exchange(2, &request()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "A scripted read failure");
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn partial_body_timeout_prevents_b() {
+        let wire = response(2, 1, 0, br#"{"result":"A"}"#);
+        let (mut c, sent) = peer(vec![bytes(&wire[..9]), Event::Error(io::ErrorKind::TimedOut), bytes(&wire[9..])], false);
+        assert_eq!(c.exchange(2, &request()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn partial_eof_prevents_b() {
+        let wire = response(2, 1, 0, br#"{"result":"A"}"#);
+        let (mut c, sent) = peer(vec![bytes(&wire[..9])], false);
+        assert_eq!(c.exchange(2, &request()).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn indeterminate_write_preserves_error_prevents_b() {
+        let (mut c, sent) = peer(vec![], true);
+        let error = c.exchange(2, &request()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "A scripted write failure");
+        assert_eq!(sent.borrow().len(), 3);
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn complete_refusal_then_matching_positive() {
+        let (mut c, _) = peer(vec![bytes(&response(2, 1, 12, br#"{"error":"conflict"}"#)), bytes(&response(5, 2, 0, br#"{"result":"B"}"#))], false);
+        assert_eq!(c.exchange(2, &request()).unwrap_err().to_string(), "registry_refusal:12:{\"error\":\"conflict\"}");
+        assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B");
+        assert_eq!(c.request, 2);
+    }
+    #[test]
+    fn association_guard_prevents_b() {
+        let (mut c, sent) = peer(vec![bytes(&response(2, 9, 0, b"{}"))], false);
+        assert_eq!(c.exchange(2, &request()).unwrap_err().to_string(), "association");
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn bad_bound_prevents_b() {
+        let (mut c, sent) = peer(vec![bytes(&((MAX_FRAME + 1) as u32).to_le_bytes())], false);
+        assert_eq!(c.exchange(2, &request()).unwrap_err().to_string(), "reply bound");
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn invalid_json_prevents_b() {
+        let (mut c, sent) = peer(vec![bytes(&response(2, 1, 0, b"{"))], false);
+        assert!(c.exchange(2, &request()).is_err());
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn local_frame_refusal_does_not_poison() {
+        let (mut c, sent) = peer(vec![bytes(&response(5, 2, 0, br#"{"result":"B"}"#))], false);
+        assert_eq!(c.exchange(2, &obj(vec![("oversize", st("x".repeat(MAX_FRAME)))])).unwrap_err().to_string(), "frame bound");
+        assert!(sent.borrow().is_empty());
+        assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B");
+    }
+}
 impl Connection for TcpStream {
     fn timeout(&mut self, ms: u32) -> io::Result<()> {
         let d = Some(Duration::from_millis(ms as u64));
@@ -61,6 +207,7 @@ pub struct Client {
     stream: Bounded,
     request: u64,
     timeout_ms: u32,
+    unusable: bool,
 }
 impl Client {
     /// Caller owns/listens on endpoint before this call and buffers arriving hints.
@@ -157,6 +304,7 @@ impl Client {
             },
             request: 0,
             timeout_ms: timeout_ms.max(1),
+            unusable: false,
         };
         client.exchange_before(1, &obj(vec![("protocol", st("membus.registry/1"))]), until)?;
         Ok(client)
@@ -175,6 +323,12 @@ impl Client {
         )
     }
     pub fn exchange_before(&mut self, opcode: u8, request: &J, until: Instant) -> io::Result<J> {
+        if self.unusable {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "registry channel unusable; reconnect required",
+            ));
+        }
         self.stream.until = until;
         self.stream.budget()?;
         let mut request = request.clone();
@@ -194,6 +348,9 @@ impl Client {
         if encoded.len() > MAX_FRAME + 4 {
             return Err(io::Error::other("frame bound"));
         }
+        // Any failed exchange may have sent a request or consumed a frame prefix.
+        // Reuse requires a complete, associated, decoded reply, including refusals.
+        self.unusable = true;
         self.stream.write_all(&encoded)?;
         let mut head = [0; 4];
         self.stream.read_exact(&mut head)?;
@@ -215,6 +372,7 @@ impl Client {
             std::str::from_utf8(&body[15..]).map_err(io::Error::other)?,
         )
         .map_err(io::Error::other)?;
+        self.unusable = false;
         if code != 0 {
             return Err(io::Error::other(format!(
                 "registry_refusal:{code}:{}",

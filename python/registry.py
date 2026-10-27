@@ -13,7 +13,7 @@ def frame(op,rid,value):
     return struct.pack('<I',len(b))+b
 class Client:
     def __init__(self,address,timeout=5,membus_client_dir=None):
-        self.address=address;self.timeout=timeout;self.rid=0;self.pipe=address.startswith('\\\\.\\pipe\\')
+        self.address=address;self.timeout=timeout;self.rid=0;self._unusable=False;self.pipe=address.startswith('\\\\.\\pipe\\')
         if self.pipe:
             if membus_client_dir:sys.path.insert(0,membus_client_dir)
             from membus import Pipe
@@ -30,10 +30,13 @@ class Client:
             b.extend(part)
         return bytes(b)
     def exchange(self,op,value):
+        if self._unusable:raise ConnectionError('registry channel unusable; reconnect required')
         self.rid+=1;encoded=frame(op,self.rid,value)
         if len(encoded)>MAX_FRAME+4:raise Refusal(4,'client frame bound')
         budget=min(self.timeout*1000,max(1,value.get('deadline_ms',self.timeout*1000)))
         deadline=int(time.time()*1000+budget)
+        # Preserve the original error; only a complete associated reply permits reuse.
+        self._unusable=True
         if self.pipe:
             at=0
             while at<len(encoded):at+=self.channel.io(encoded[at:],len(encoded)-at,deadline,True)
@@ -43,6 +46,7 @@ class Client:
         b=self.read(n,deadline);major,minor,reply_op,rid,code=struct.unpack('<HHBQH',b[:15])
         if (major,minor,reply_op,rid)!=(1,0,op|128,self.rid):raise ValueError('reply association')
         answer=json.loads(b[15:])
+        self._unusable=False
         if code:raise Refusal(code,answer)
         return answer
     def call(self,op,**fields):
