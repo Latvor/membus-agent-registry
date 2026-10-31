@@ -122,6 +122,7 @@ fn serve_rejects_statically_invalid_values() {
         ("pipe", "\\\\.\\pipe\\bad\0suffix", r"\\.\pipe\s", "ns"),
         ("tcp", "127.0.0.1:0", "", "ns"),
         ("tcp", "127.0.0.1:0", r"C:\ordinary-file", "ns"),
+        ("tcp", "127.0.0.1:0", r"\\.\PIPE\store", "ns"),
         ("tcp", "127.0.0.1:0", r"\\.\pipe\s", ""),
     ] {
         assert!(

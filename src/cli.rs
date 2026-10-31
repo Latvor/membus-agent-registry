@@ -98,6 +98,12 @@ pub fn parse_command(args: &[String]) -> io::Result<Command> {
             Transport::Tcp => tcp_bind_address(&args[3])?,
             Transport::Pipe => pipe_address(&args[3])?,
         }
+        // Match the pinned resident client's static admission before starting a worker.
+        if !args[5].starts_with(r"\\.\pipe\") {
+            return Err(io::Error::other(
+                "explicit local membus named pipe required",
+            ));
+        }
         pipe_address(&args[5])?;
         if args[6].is_empty() {
             return Err(io::Error::other("namespace required"));
