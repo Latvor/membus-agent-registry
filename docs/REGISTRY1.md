@@ -51,6 +51,13 @@ Backing refusals20 cursor_expired,21 invalid_cursor,22 snapshot_full,
 23 resume_gap and24 subscription_missing retain their backing
 numbers; callers must treat refused capture as incomplete rather than empty.
 The Python consumer may report these numeric errors without named categories.
+The Rust client keeps its `io::Result` interface. For a complete associated
+decoded refusal, `client::Refusal::from_error(&error)` borrows the numeric
+`code()` and decoded `detail()` without parsing error text. Display remains
+`registry_refusal:<code>:<encoded JSON>` for existing consumers. Transport,
+association and decoding failures have no typed refusal. A complete refusal
+leaves the channel reusable; an indeterminate exchange requires explicit
+reconnection and does not automatically replay the operation.
 A failed
 enrollment permits launch. An absent registered record differs from unavailable
 daemon/store and does not assert a native process is absent. Access-denied or

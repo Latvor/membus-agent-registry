@@ -181,6 +181,82 @@ mod framing_tests {
         assert!(sent.borrow().is_empty());
         assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B");
     }
+    #[test]
+    fn typed_refusal_preserves_detail_display_and_continuation() {
+        let detail = br#"{"detail":{"birth":18446744073709551615,"number":1.00e2},"error":"conflict"}"#;
+        let (mut c, _) = peer(vec![bytes(&response(2, 1, 12, detail)), bytes(&response(5, 2, 0, br#"{"result":"B"}"#))], false);
+        let error = c.exchange(2, &request()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "registry_refusal:12:{\"detail\":{\"birth\":18446744073709551615,\"number\":1.00e2},\"error\":\"conflict\"}");
+        let refusal = Refusal::from_error(&error).expect("complete associated refusal");
+        assert_eq!(refusal.code(), 12);
+        assert_eq!(refusal.detail().encode().as_bytes(), detail);
+        assert_eq!(refusal.detail().get("detail").get("birth").n(), Some(u64::MAX));
+        assert_eq!(refusal.detail().get("detail").get("number").encode(), "1.00e2");
+        assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B");
+        assert_eq!(c.request, 2);
+    }
+    #[test]
+    fn unlisted_refusal_retains_full_numeric_code() {
+        let (mut c, _) = peer(vec![bytes(&response(2, 1, u16::MAX, br#"{"error":"future"}"#)), bytes(&response(5, 2, 0, b"{}"))], false);
+        let error = c.exchange(2, &request()).unwrap_err();
+        let refusal = Refusal::from_error(&error).expect("unlisted numeric refusal");
+        assert_eq!(refusal.code(), u16::MAX);
+        assert_eq!(refusal.detail().get("error").s(), "future");
+        assert_eq!(error.to_string(), "registry_refusal:65535:{\"error\":\"future\"}");
+        assert!(c.exchange(5, &obj(vec![("op", st("get"))])).is_ok());
+    }
+    #[test]
+    fn accessor_does_not_classify_transport_or_similar_text() {
+        for error in [
+            io::Error::new(io::ErrorKind::TimedOut, "registry_refusal:12:{}"),
+            io::Error::other("registry_refusal:12:{}"),
+            io::Error::other("association"),
+        ] {
+            assert!(Refusal::from_error(&error).is_none());
+        }
+    }
+    #[test]
+    fn malformed_refusal_is_not_typed_and_prevents_b() {
+        for body in [b"{".as_slice(), b"\xff".as_slice()] {
+            let (mut c, sent) = peer(vec![bytes(&response(2, 1, 12, body))], false);
+            let error = c.exchange(2, &request()).unwrap_err();
+            assert!(Refusal::from_error(&error).is_none());
+            no_followup(&mut c, &sent);
+        }
+    }
+    #[test]
+    fn unassociated_refusal_is_not_typed_and_prevents_b() {
+        let (mut c, sent) = peer(vec![bytes(&response(2, 9, 12, b"{}"))], false);
+        let error = c.exchange(2, &request()).unwrap_err();
+        assert_eq!(error.to_string(), "association");
+        assert!(Refusal::from_error(&error).is_none());
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn partial_refusal_is_not_typed_and_prevents_b() {
+        let wire = response(2, 1, 12, br#"{"error":"conflict"}"#);
+        let (mut c, sent) = peer(vec![bytes(&wire[..20]), Event::Error(io::ErrorKind::TimedOut), bytes(&wire[20..])], false);
+        let error = c.exchange(2, &request()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(Refusal::from_error(&error).is_none());
+        no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn existing_diagnostic_refusal_display_bytes_are_unchanged() {
+        for (code, expected) in [
+            (16, "registry_refusal:16:{\"error\":\"same\"}"),
+            (17, "registry_refusal:17:{\"error\":\"same\"}"),
+            (1001, "registry_refusal:1001:{\"error\":\"same\"}"),
+            (1003, "registry_refusal:1003:{\"error\":\"same\"}"),
+            (1004, "registry_refusal:1004:{\"error\":\"same\"}"),
+        ] {
+            let (mut c, _) = peer(vec![bytes(&response(2, 1, code, br#"{"error":"same"}"#))], false);
+            let error = c.exchange(2, &request()).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(Refusal::from_error(&error).unwrap().code(), code);
+        }
+    }
 }
 impl Connection for TcpStream {
     fn timeout(&mut self, ms: u32) -> io::Result<()> {
@@ -225,6 +301,32 @@ impl Write for Bounded {
         self.inner.flush()
     }
 }
+/// A complete, associated and decoded Registry/1 refusal carried by `io::Error`.
+/// Transport and decoding failures do not become refusals by matching error text.
+#[derive(Debug)]
+pub struct Refusal {
+    code: u16,
+    detail: J,
+}
+impl Refusal {
+    /// Borrow the refusal from an error returned by this client, without parsing Display.
+    pub fn from_error(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref::<Self>()
+    }
+    pub fn code(&self) -> u16 {
+        self.code
+    }
+    pub fn detail(&self) -> &J {
+        &self.detail
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "registry_refusal:{}:{}", self.code, self.detail.encode())
+    }
+}
+impl std::error::Error for Refusal {}
+
 pub struct Client {
     stream: Bounded,
     request: u64,
@@ -396,10 +498,7 @@ impl Client {
         .map_err(io::Error::other)?;
         self.unusable = false;
         if code != 0 {
-            return Err(io::Error::other(format!(
-                "registry_refusal:{code}:{}",
-                value.encode()
-            )));
+            return Err(io::Error::other(Refusal { code, detail: value }));
         }
         Ok(value)
     }
