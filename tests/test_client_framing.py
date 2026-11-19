@@ -113,15 +113,16 @@ class FramingTests(unittest.TestCase):
                 self.assert_no_followup(peer)
 
     def test_complete_refusal_then_matching_positive(self):
+        result = 'B \u00e9 \U0001f680'
         for pipe in (False, True):
             with self.subTest(pipe=pipe):
                 peer = client([reply(code=12, body=b'{"error":"conflict"}'),
-                               reply(op=5, rid=2, body=b'{"result":"B"}')], pipe)
+                               reply(op=5, rid=2, body=registry.payload({'result': result}))], pipe)
                 with self.assertRaises(registry.Refusal) as caught:
                     peer.exchange(2, {'op': 'register', 'op_id': 'A'})
                 self.assertEqual(caught.exception.code, 12)
                 self.assertEqual(caught.exception.detail, {'error': 'conflict'})
-                self.assertEqual(peer.exchange(5, {'op': 'get'}), {'result': 'B'})
+                self.assertEqual(peer.exchange(5, {'op': 'get'}), {'result': result})
                 self.assertEqual(peer.rid, 2)
 
     def test_association_guard_prevents_b(self):
@@ -141,6 +142,24 @@ class FramingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             peer.exchange(2, {'op': 'register', 'op_id': 'A'})
         self.assert_no_followup(peer)
+
+    def test_nonconforming_reply_encoding_prevents_b(self):
+        conflict = '{"error":"conflict"}'
+        bodies = {
+            encoding: conflict.encode(encoding)
+            for encoding in ('utf-8-sig', 'utf-16', 'utf-16-le', 'utf-16-be',
+                             'utf-32', 'utf-32-le', 'utf-32-be')
+        }
+        bodies['invalid byte'] = b'{"error":"\xff"}'
+        bodies['encoded surrogate'] = b'{"error":"\xed\xa0\x80"}'
+
+        for pipe in (False, True):
+            for encoding, body in bodies.items():
+                with self.subTest(pipe=pipe, encoding=encoding):
+                    peer = client([reply(code=12, body=body), reply(op=3, rid=2)], pipe)
+                    with self.assertRaises(ValueError):
+                        peer.exchange(2, {'op': 'register', 'op_id': 'A'})
+                    self.assert_no_followup(peer)
 
     def test_local_frame_refusal_does_not_poison(self):
         peer = client([reply(op=5, rid=2, body=b'{"result":"B"}')])

@@ -45,7 +45,8 @@ class Client:
         if not 15<=n<=MAX_FRAME:raise ValueError('reply frame bound')
         b=self.read(n,deadline);major,minor,reply_op,rid,code=struct.unpack('<HHBQH',b[:15])
         if (major,minor,reply_op,rid)!=(1,0,op|128,self.rid):raise ValueError('reply association')
-        answer=json.loads(b[15:])
+        # Decode explicitly so JSON cannot auto-detect other wire encodings.
+        answer=json.loads(b[15:].decode('utf-8'))
         self._unusable=False
         if code:raise Refusal(code,answer)
         return answer

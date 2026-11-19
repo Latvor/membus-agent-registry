@@ -129,9 +129,10 @@ mod framing_tests {
     }
     #[test]
     fn complete_refusal_then_matching_positive() {
-        let (mut c, _) = peer(vec![bytes(&response(2, 1, 12, br#"{"error":"conflict"}"#)), bytes(&response(5, 2, 0, br#"{"result":"B"}"#))], false);
+        let body = r#"{"result":"B é 🚀"}"#;
+        let (mut c, _) = peer(vec![bytes(&response(2, 1, 12, br#"{"error":"conflict"}"#)), bytes(&response(5, 2, 0, body.as_bytes()))], false);
         assert_eq!(c.exchange(2, &request()).unwrap_err().to_string(), "registry_refusal:12:{\"error\":\"conflict\"}");
-        assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B");
+        assert_eq!(c.exchange(5, &obj(vec![("op", st("get"))])).unwrap().get("result").s(), "B é 🚀");
         assert_eq!(c.request, 2);
     }
     #[test]
@@ -151,6 +152,27 @@ mod framing_tests {
         let (mut c, sent) = peer(vec![bytes(&response(2, 1, 0, b"{"))], false);
         assert!(c.exchange(2, &request()).is_err());
         no_followup(&mut c, &sent);
+    }
+    #[test]
+    fn nonconforming_reply_encoding_prevents_b() {
+        let bodies: &[&[u8]] = &[
+            b"\xef\xbb\xbf{}",              // UTF-8 with BOM
+            b"\xff\xfe{\x00}\x00",          // UTF-16LE with BOM
+            b"\x00{\x00}",                  // UTF-16BE without BOM
+            b"\x00\x00\xfe\xff\x00\x00\x00{\x00\x00\x00}", // UTF-32BE with BOM
+            b"{\x00\x00\x00}\x00\x00\x00", // UTF-32LE without BOM
+            b"{\"error\":\"\xff\"}",
+            b"{\"error\":\"\xed\xa0\x80\"}", // UTF-8 encoding of a surrogate
+        ];
+        for body in bodies {
+            let (mut c, sent) = peer(
+                vec![bytes(&response(2, 1, 12, body)), bytes(&response(3, 2, 0, b"{}"))],
+                false,
+            );
+            let error = c.exchange(2, &request()).unwrap_err();
+            assert!(!error.to_string().starts_with("registry_refusal:"), "{body:?}");
+            no_followup(&mut c, &sent);
+        }
     }
     #[test]
     fn local_frame_refusal_does_not_poison() {
