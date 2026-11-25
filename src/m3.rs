@@ -707,7 +707,7 @@ impl Registry {
             let mut bytes = 0;
             if opcode != 9 {
                 for r in view.records.iter().skip(offset).take(limit) {
-                    let n = r.encode().len();
+                    let n = r.encode().len() + 1;
                     if bytes + n > MAX_FRAME - 2048 {
                         break;
                     }
@@ -718,27 +718,40 @@ impl Registry {
             if opcode != 9 && rows.is_empty() && offset < view.records.len() {
                 return Err(4);
             }
-            let next = if opcode != 9 && offset + rows.len() < view.records.len() {
-                st(format!("{token}:{}", offset + rows.len()))
-            } else {
-                J::Null
+            let build = |rows: &[J]| -> J {
+                let next = if opcode != 9 && offset + rows.len() < view.records.len() {
+                    st(format!("{token}:{}", offset + rows.len()))
+                } else {
+                    J::Null
+                };
+                obj(vec![
+                    ("records", arr(rows.to_vec())),
+                    ("snapshot", st(token.clone())),
+                    ("cursor", next.clone()),
+                    ("complete", J::Bool(true)),
+                    ("more", J::Bool(!next.is_null())),
+                    ("snapshot_unix_ms", num(view.unix_ms)),
+                    ("epoch", num(self.epoch)),
+                    ("store_epoch", num(view.store_epoch)),
+                    ("coverage", st("registered_only")),
+                    ("registered", num(view.records.len())),
+                    ("up", num(view.up)),
+                    ("unknown", num(view.unknown)),
+                    ("machine_complete", J::Bool(false)),
+                    ("snapshot_age_ms", num(view.at.elapsed().as_millis())),
+                ])
             };
-            Ok(obj(vec![
-                ("records", arr(rows)),
-                ("snapshot", st(token)),
-                ("cursor", next.clone()),
-                ("complete", J::Bool(true)),
-                ("more", J::Bool(!next.is_null())),
-                ("snapshot_unix_ms", num(view.unix_ms)),
-                ("epoch", num(self.epoch)),
-                ("store_epoch", num(view.store_epoch)),
-                ("coverage", st("registered_only")),
-                ("registered", num(view.records.len())),
-                ("up", num(view.up)),
-                ("unknown", num(view.unknown)),
-                ("machine_complete", J::Bool(false)),
-                ("snapshot_age_ms", num(view.at.elapsed().as_millis())),
-            ]))
+            let mut response = build(&rows);
+            while opcode != 9 && crate::reply(opcode, 0, 0, &response).len() > MAX_FRAME + 4 {
+                if rows.pop().is_none() {
+                    return Err(4);
+                }
+                if rows.is_empty() && offset < view.records.len() {
+                    return Err(4);
+                }
+                response = build(&rows);
+            }
+            Ok(response)
         }
     }
 }

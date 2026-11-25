@@ -65,7 +65,7 @@ impl Publication {
         id: &str,
         identity: (u32, u64),
         until: Instant,
-    ) -> Result<Self, u16> {
+    ) -> Result<(Self, backend::Kv), u16> {
         let (base, old) = s.records.get(id).ok_or(1004u16)?;
         let mut record = old.clone();
         let mut values = record.get("registrations").a().to_vec();
@@ -114,13 +114,11 @@ impl Publication {
         );
         let record = r.prepare_record(s, id, record, kind, &opid, true)?;
         let bytes = record.encode().into_bytes();
-        let mut digest = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut digest);
         let envelope_key = format!(
-            "revision/{}/{:020}/{:016x}",
+            "revision/{}/{:020}/{}",
             key(id),
             number(&record, "revision"),
-            digest.finish()
+            &sha256_hex(&bytes)[..16]
         );
         let kv = backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?;
         let envelope = kv
@@ -145,22 +143,26 @@ impl Publication {
             .len()
             .saturating_mul(4)
             .saturating_add(envelope_key.len() + opid.len() + id.len() + 4096);
-        Ok(Self {
-            identity,
-            id: id.into(),
-            record,
-            bytes,
-            base: *base,
-            epoch: kv.epoch(),
-            envelope_key,
-            envelope,
-            head,
-            envelope_done: false,
-            envelope_unknown: false,
-            head_unknown: false,
-            blocked: None,
-            charge,
-        })
+        let epoch = kv.epoch();
+        Ok((
+            Self {
+                identity,
+                id: id.into(),
+                record,
+                bytes,
+                base: *base,
+                epoch,
+                envelope_key,
+                envelope,
+                head,
+                envelope_done: false,
+                envelope_unknown: false,
+                head_unknown: false,
+                blocked: None,
+                charge,
+            },
+            kv,
+        ))
     }
     fn send(
         kv: &mut backend::Kv,
@@ -201,8 +203,17 @@ impl Publication {
         }
         Progress::Pending(code)
     }
-    pub fn drive(&mut self, r: &Registry, s: &mut State, until: Instant) -> Result<Progress, u16> {
-        let mut kv = backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?;
+    pub fn drive(
+        &mut self,
+        r: &Registry,
+        s: &mut State,
+        kv: Option<backend::Kv>,
+        until: Instant,
+    ) -> Result<Progress, u16> {
+        let mut kv = match kv {
+            Some(existing) => existing,
+            None => backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?,
+        };
         let current = kv
             .get(
                 &r.namespace,
@@ -291,10 +302,10 @@ impl Registry {
         self.m3_seam(&format!("before_down:{id}"))?;
         self.m3_seam(&format!("before_down:{id}:{}", identity.0))?;
         let until = Instant::now() + Duration::from_millis(500);
-        let mut publication = if let Some(p) = s.pending_attempts.remove(&key) {
-            p
+        let (mut publication, kv) = if let Some(p) = s.pending_attempts.remove(&key) {
+            (p, None)
         } else {
-            let p = Publication::new(self, s, id, identity, until)?;
+            let (p, kv) = Publication::new(self, s, id, identity, until)?;
             if s.pending_attempts
                 .values()
                 .map(|p| p.charge)
@@ -304,9 +315,9 @@ impl Registry {
             {
                 return Err(7);
             }
-            p
+            (p, Some(kv))
         };
-        let outcome = publication.drive(self, s, until);
+        let outcome = publication.drive(self, s, kv, until);
         if !matches!(&outcome, Ok(Progress::Complete | Progress::Rebase)) {
             s.pending_attempts.insert(key, publication);
         }

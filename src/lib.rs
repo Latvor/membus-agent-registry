@@ -9,10 +9,80 @@ use json::{arr, num, obj, parse, st, J};
 use native::Process;
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Deterministic FIPS 180-4 SHA-256 hex digest (zero external dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const MAX_TAGS: usize = 65536;
 pub fn frame(op: u8, id: u64, payload: &[u8]) -> Vec<u8> {
@@ -249,17 +319,11 @@ pub struct SubscriptionReply {
 impl SubscriptionReply {
     pub fn sent(mut self) {
         self.sent = true;
-        if let Some(owner) = self
-            .registry
-            .state
-            .lock()
-            .unwrap()
-            .m3
-            .subscriptions
-            .get_mut(&self.token)
-        {
-            if *owner == m3::SubscriptionOwner::InFlight {
-                *owner = m3::SubscriptionOwner::HandedOff;
+        if let Ok(mut s) = self.registry.state.lock() {
+            if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
+                if *owner == m3::SubscriptionOwner::InFlight {
+                    *owner = m3::SubscriptionOwner::HandedOff;
+                }
             }
         }
         let _ = self.registry.m3_seam("after_subscription_handoff");
@@ -268,10 +332,11 @@ impl SubscriptionReply {
 impl Drop for SubscriptionReply {
     fn drop(&mut self) {
         if !self.sent {
-            let mut s = self.registry.state.lock().unwrap();
-            if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
-                *owner = m3::SubscriptionOwner::Cleanup;
-                s.m3.cleanup_after = Instant::now();
+            if let Ok(mut s) = self.registry.state.lock() {
+                if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
+                    *owner = m3::SubscriptionOwner::Cleanup;
+                    s.m3.cleanup_after = Instant::now();
+                }
             }
         }
     }
@@ -504,13 +569,11 @@ impl Registry {
         let mut kv = backend::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
         // Immutable revision envelope is prepared before the conditional head publication.
         // Readers resolve committed events through the head; an orphan envelope is pending.
-        let mut digest = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut digest);
         let envelope = format!(
-            "revision/{}/{:020}/{:016x}",
+            "revision/{}/{:020}/{}",
             key(id),
             revision,
-            digest.finish()
+            &sha256_hex(bytes.as_bytes())[..16]
         );
         // The shared encoder checks both complete requests before either write.
         kv.prepare_cas(
@@ -688,12 +751,12 @@ impl Registry {
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect();
-        for (identity, ids) in pending {
-            let mut unresolved = Vec::new();
-            let mut ids = ids;
+        'pending: for (identity, mut ids) in pending {
             ids.sort();
             ids.dedup();
-            for id in ids {
+            let mut unresolved = Vec::new();
+            let mut iter = ids.into_iter();
+            while let Some(id) = iter.next() {
                 match self.discharge(&mut s, identity, &id) {
                     Ok(pending::Progress::Complete) => {
                         s.pending_basis.remove(&(identity, id));
@@ -705,6 +768,14 @@ impl Registry {
                         s.m3.down_error = code;
                         unresolved.push(id);
                         s.retry_after = Instant::now() + Duration::from_secs(1);
+                        // On backend-wide timeout or store unavailability, stop the batch
+                        // immediately instead of holding Mutex<State> for N * 500ms.
+                        // Per-record errors (6/1004/14/16/etc.) allow healthy siblings to settle.
+                        if matches!(code, 5 | 1003) {
+                            unresolved.extend(iter);
+                            s.pending_down.insert(identity, unresolved);
+                            break 'pending;
+                        }
                     }
                 }
             }
@@ -943,10 +1014,14 @@ impl Registry {
                 ]),
             );
         }
+        let req_pid = number(&request, "pid");
+        if req_pid == 0 || req_pid > u32::MAX as u64 {
+            return error(1002, "process_unknown");
+        }
         if (op == "register" || op == "register_launcher")
             && request.get("creation_filetime").is_null()
         {
-            match Process::open(number(&request, "pid") as u32, None) {
+            match Process::open(req_pid as u32, None) {
                 Ok(p) => {
                     put(&mut request, "creation_filetime", num(p.created));
                 }
@@ -1098,11 +1173,29 @@ impl Registry {
             let next_state = membership_state(&contributions);
             put(&mut record, "registrations", arr(contributions));
             put(&mut record, "state", st(next_state));
-            put(
-                &mut record,
-                "down_basis",
-                st("caller_reported; process lifetime independent"),
+            let kernel_basis = matches!(
+                record.get("down_basis").s(),
+                "kernel_wait_exact_identity"
+                    | "kernel_creation_time_mismatch"
+                    | "kernel_process_absent"
             );
+            if next_state == "up" {
+                if let J::Obj(ref mut fields) = record {
+                    fields.remove("down_basis");
+                }
+            } else if next_state == "down" {
+                if !kernel_basis {
+                    put(
+                        &mut record,
+                        "down_basis",
+                        st("caller_reported; process lifetime independent"),
+                    );
+                }
+            } else if !kernel_basis {
+                if let J::Obj(ref mut fields) = record {
+                    fields.remove("down_basis");
+                }
+            }
         } else {
             let tags = match request.get("tags_bytes") {
                 J::Null => "{}",
@@ -1321,5 +1414,95 @@ mod tests {
     fn tags_preserve_number_spelling() {
         let j = parse("{\"x\":1.00e2,\"nested\":[true,null,\"λ\"]}").unwrap();
         assert!(j.encode().contains("1.00e2"));
+    }
+    #[test]
+    fn sha256_hex_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+    #[test]
+    fn pid_above_u32_max_rejected_before_process_open() {
+        let r = Registry::new(
+            r"\\.\pipe\membus-agent-registry-nonexistent-pid-test".into(),
+            "test".into(),
+        );
+        let overflow_pid = (1u64 << 32) + std::process::id() as u64;
+        // Inject cached empty record? Actually load() runs before pid check on cache miss,
+        // so seed cache to ensure we reach the pid validation directly without backend I/O.
+        {
+            let mut s = r.state.lock().unwrap();
+            let mut rec = obj(vec![
+                ("id", st("agent-a")),
+                ("generation", num(1)),
+                ("revision", num(1)),
+                ("state", st("down")),
+                ("process_state", st("down")),
+                ("process", obj(vec![("pid", num(1)), ("creation_filetime", num(1))])),
+                ("registrations", arr(vec![])),
+            ]);
+            rec.put("epoch", num(r.epoch));
+            rec.put(
+                "event",
+                obj(vec![
+                    ("kind", st("agent-down")),
+                    ("delivery", st("committed_head_hint; socket_delivery_not_receipt")),
+                    ("revision", num(1)),
+                ]),
+            );
+            rec.put("last_op_id", st("seed"));
+            s.records.insert("agent-a".into(), (1, rec));
+        }
+        let req = obj(vec![
+            ("op", st("register")),
+            ("id", st("agent-a")),
+            ("pid", num(overflow_pid)),
+            ("op_id", st("op-overflow")),
+            ("deadline_ms", num(250)),
+        ]);
+        let (code, body) = r.dispatch(2, req.encode().as_bytes());
+        assert_eq!(code, 1002);
+        assert_eq!(body.get("error").s(), "process_unknown");
+    }
+    #[test]
+    fn poll_breaks_on_first_discharge_failure_and_preserves_remaining() {
+        let r = Registry::new(
+            r"\\.\pipe\membus-agent-registry-nonexistent-poll-test".into(),
+            "test".into(),
+        );
+        {
+            let mut s = r.state.lock().unwrap();
+            s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
+            s.retry_after = Instant::now() - Duration::from_secs(1);
+            for i in 0..5u32 {
+                let id = format!("agent-{i}");
+                let identity = (1000 + i, 9999u64);
+                s.pending_down.insert(identity, vec![id.clone()]);
+                s.pending_basis
+                    .insert((identity, id), "kernel_wait_exact_identity");
+            }
+        }
+        let started = Instant::now();
+        r.poll();
+        let elapsed = started.elapsed();
+        let s = r.state.lock().unwrap();
+        assert_eq!(
+            s.pending_down.len(),
+            5,
+            "all 5 pending records must remain queued after breaking on first failure"
+        );
+        assert!(
+            s.retry_after > Instant::now(),
+            "retry_after must be set after backend failure"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "poll() should break on first failure instead of spinning N*500ms (elapsed={elapsed:?})"
+        );
     }
 }

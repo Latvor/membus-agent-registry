@@ -105,8 +105,8 @@ pub fn parse_command(args: &[String]) -> io::Result<Command> {
             ));
         }
         pipe_address(&args[5])?;
-        if args[6].is_empty() {
-            return Err(io::Error::other("namespace required"));
+        if args[6].is_empty() || args[6].len() > 256 {
+            return Err(io::Error::other("namespace required (1..=256 bytes)"));
         }
         return Ok(Command::Serve {
             transport,
@@ -232,19 +232,23 @@ pub fn build_request(cmd: &str, mut request: J) -> io::Result<J> {
         request.put("registration_id", st("launcher"));
     }
     if request.get("op_id").is_null() {
-        use std::hash::{Hash, Hasher};
-        if request.get("creation_filetime").is_null() && request.get("pid").n().is_some() {
-            if let Ok(p) = native::Process::open(request.get("pid").n().unwrap() as u32, None) {
-                request.put("creation_filetime", num(p.created));
+        if request.get("creation_filetime").is_null() {
+            if let Some(pid) = request
+                .get("pid")
+                .n()
+                .filter(|&p| p > 0 && p <= u32::MAX as u64)
+            {
+                if let Ok(p) = native::Process::open(pid as u32, None) {
+                    request.put("creation_filetime", num(p.created));
+                }
             }
         }
         let mut normalized = request.clone();
         if let J::Obj(ref mut o) = normalized {
             o.remove("deadline_ms");
         }
-        let mut digest = std::collections::hash_map::DefaultHasher::new();
-        normalized.encode().hash(&mut digest);
-        request.put("op_id", st(format!("auto:{:016x}", digest.finish())));
+        let digest = membus_agent_registry::sha256_hex(normalized.encode().as_bytes());
+        request.put("op_id", st(format!("auto:{}", &digest[..16])));
     }
     Ok(request)
 }

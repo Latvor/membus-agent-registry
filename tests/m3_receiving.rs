@@ -2384,6 +2384,92 @@ fn noop_launcher_reply_preserves_committed_primary_proof_without_publication() {
     drop(launcher);
 }
 
+#[test]
+fn unregister_clears_down_basis_on_up_and_preserves_kernel_proof_on_down() {
+    // Part 1: unregistering launcher while host remains "up" must NOT attach down_basis to the live record
+    let f = Fixture::new("unreg-basis", &[]);
+    let r = f.registry();
+    let host = owned_child();
+    let launcher = owned_child();
+    let hp = Process::open(host.0.id(), None).unwrap();
+    let lp = Process::open(launcher.0.id(), None).unwrap();
+    reg(&r, "A", &hp, "host", "{}", None);
+    let mut ql = req("register_launcher");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(lp.pid)),
+        ("creation_filetime", num(lp.created)),
+        ("registration_id", st("launcher")),
+        ("op_id", st("unreg-basis-launcher")),
+    ] {
+        ql.put(k, v);
+    }
+    okay(&r, 4, ql);
+    let mut ul = req("unregister");
+    for (k, v) in [
+        ("id", st("A")),
+        ("pid", num(lp.pid)),
+        ("creation_filetime", num(lp.created)),
+        ("registration_id", st("launcher")),
+        ("op_id", st("unreg-launcher-while-host-up")),
+    ] {
+        ul.put(k, v);
+    }
+    let after_ul = okay(&r, 3, ul);
+    assert_eq!(after_ul.get("record").get("state").s(), "up");
+    assert!(
+        after_ul.get("record").get("down_basis").is_null(),
+        "live 'up' record must not carry down_basis after unregistering sibling contribution"
+    );
+
+    // Part 2: host kernel-dies -> record has kernel_wait_exact_identity;
+    // unregistering remaining launcher must preserve authoritative kernel_* proof!
+    let host2 = owned_child();
+    let launcher2 = owned_child();
+    let hp2 = Process::open(host2.0.id(), None).unwrap();
+    let lp2 = Process::open(launcher2.0.id(), None).unwrap();
+    reg(&r, "B", &hp2, "host", "{}", None);
+    let mut ql2 = req("register_launcher");
+    for (k, v) in [
+        ("id", st("B")),
+        ("pid", num(lp2.pid)),
+        ("creation_filetime", num(lp2.created)),
+        ("registration_id", st("launcher")),
+        ("op_id", st("unreg-basis-launcher2")),
+    ] {
+        ql2.put(k, v);
+    }
+    okay(&r, 4, ql2);
+    drop(host2);
+    r.m3_test_tick();
+    let mid = get(&r, "B");
+    assert_eq!(mid.get("record").get("state").s(), "pending");
+    assert_eq!(
+        mid.get("record").get("down_basis").s(),
+        "kernel_wait_exact_identity"
+    );
+    let mut ul2 = req("unregister");
+    for (k, v) in [
+        ("id", st("B")),
+        ("pid", num(lp2.pid)),
+        ("creation_filetime", num(lp2.created)),
+        ("registration_id", st("launcher")),
+        ("op_id", st("unreg-launcher2-after-kernel-down")),
+    ] {
+        ul2.put(k, v);
+    }
+    let after_ul2 = okay(&r, 3, ul2);
+    assert_eq!(after_ul2.get("record").get("state").s(), "down");
+    assert_eq!(
+        after_ul2.get("record").get("down_basis").s(),
+        "kernel_wait_exact_identity",
+        "unregister must preserve authoritative kernel_* down_basis proof"
+    );
+    drop(host);
+    drop(launcher);
+    drop(launcher2);
+}
+
 fn json_record(bytes: &[u8]) -> J {
     membus_agent_registry::json::parse_record(std::str::from_utf8(bytes).unwrap()).unwrap()
 }

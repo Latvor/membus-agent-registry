@@ -107,12 +107,32 @@ impl Pipe {
             WaitForSingleObject(event.0, if kind == 2 { u32::MAX } else { self.idle_ms })
         };
         if wait != 0 {
+            let wait_err = if wait == 0xFFFF_FFFF {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
             // Keep event, OVERLAPPED and buffer alive until the kernel is done.
-            unsafe {
+            let completed = unsafe {
                 CancelIoEx(h, &mut operation);
-                GetOverlappedResult(h, &mut operation, &mut done, 1);
+                GetOverlappedResult(h, &mut operation, &mut done, 1)
+            };
+            if let Some(err) = wait_err {
+                return Err(err);
             }
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe idle timeout"));
+            if wait == 258 {
+                if completed != 0 {
+                    return Ok(done as usize);
+                }
+                let drain_err = io::Error::last_os_error();
+                if drain_err.raw_os_error() == Some(995) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe idle timeout"));
+                }
+                return Err(drain_err);
+            }
+            return Err(io::Error::other(format!(
+                "unexpected pipe wait result: {wait}"
+            )));
         }
         if unsafe { GetOverlappedResult(h, &mut operation, &mut done, 0) } == 0 {
             return Err(io::Error::last_os_error());

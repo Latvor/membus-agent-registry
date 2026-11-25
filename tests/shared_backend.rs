@@ -11,7 +11,6 @@ use membus_agent_registry::{
 };
 use std::{
     fs,
-    hash::{Hash, Hasher},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -38,22 +37,18 @@ fn d() -> Deadline {
 }
 fn envelope_key(id: &str, record: &J) -> String {
     let bytes = record.encode();
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut digest);
     format!(
-        "revision/{}/{:020}/{:016x}",
+        "revision/{}/{:020}/{}",
         hex(id),
         record.get("revision").n().unwrap(),
-        digest.finish()
+        &membus_agent_registry::sha256_hex(bytes.as_bytes())[..16]
     )
 }
 fn native_envelope_key(id: &str, bytes: &[u8], revision: u64) -> String {
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
-    bytes.to_vec().hash(&mut digest);
     format!(
-        "revision/{}/{revision:020}/{:016x}",
+        "revision/{}/{revision:020}/{}",
         hex(id),
-        digest.finish()
+        &membus_agent_registry::sha256_hex(bytes)[..16]
     )
 }
 fn mutation_sizes(
@@ -267,10 +262,10 @@ fn long_record_kernel_down_preserves_record_limit_and_fits_backend_frame() {
     assert!(value.version > before.version);
     assert!(value.bytes.len() <= membus_agent_registry::MAX_FRAME - 2048);
     let native_key = native_envelope_key(&id, &value.bytes, 4);
-    assert_ne!(
+    assert_eq!(
         native_key,
         envelope_key(&id, &record),
-        "native bytes and caller String hashes are distinct for this actual record"
+        "native and caller SHA-256 content hashes match for identical record bytes"
     );
     let down_sizes = mutation_sizes(
         &bus,

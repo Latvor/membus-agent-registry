@@ -221,7 +221,7 @@ pub fn pipes(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()
         first = false;
         let mut f = crate::pipe_io::Pipe::new(unsafe { File::from_raw_handle(h) }, idle_ms);
         if let Err(error) = f.connect() {
-            if error.raw_os_error() == Some(232) {
+            if matches!(error.raw_os_error(), Some(109 | 232 | 233)) {
                 continue;
             }
             return Err(error);
@@ -252,9 +252,14 @@ pub fn tcp(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()> 
             drop(stream);
             continue;
         }
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_millis(idle_ms as u64)))?;
-        stream.set_write_timeout(Some(std::time::Duration::from_millis(idle_ms as u64)))?;
+        let idle = Some(std::time::Duration::from_millis(idle_ms as u64));
+        if stream.set_nodelay(true).is_err()
+            || stream.set_read_timeout(idle).is_err()
+            || stream.set_write_timeout(idle).is_err()
+        {
+            drop(stream);
+            continue;
+        }
         let s = store.clone();
         active.fetch_add(1, Ordering::AcqRel);
         let permit = Permit(active.clone());
@@ -265,4 +270,102 @@ pub fn tcp(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()> 
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn tcp_server_survives_immediate_client_disconnect() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let registry = Registry::new(
+            r"\\.\pipe\membus-agent-registry-nonexistent-tcp-test".into(),
+            "test".into(),
+        );
+        let addr_str = addr.to_string();
+        let server_addr = addr_str.clone();
+        thread::spawn(move || {
+            let _ = tcp(&server_addr, registry, 1000);
+        });
+        // Wait for listener bind
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(s) = TcpStream::connect(addr) {
+                // Immediately drop/reset without sending Hello
+                drop(s);
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "tcp server did not start");
+        // Drop several immediate connections in a row
+        for _ in 0..5 {
+            if let Ok(s) = TcpStream::connect(addr) {
+                drop(s);
+            }
+        }
+        // Server must still accept a real client and serve health
+        let mut client = membus_agent_registry::client::Client::connect(&addr_str, 2000).unwrap();
+        let res = client
+            .exchange(6, &obj(vec![("op", st("health"))]))
+            .unwrap();
+        assert!(res.get("epoch").n().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_server_survives_immediate_client_disconnect() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pipe_name = format!(
+            r"\\.\pipe\membus-agent-registry-disconnect-test-{}-{nonce}",
+            std::process::id()
+        );
+        let registry = Registry::new(
+            r"\\.\pipe\membus-agent-registry-nonexistent-pipe-test".into(),
+            "test".into(),
+        );
+        let server_pipe = pipe_name.clone();
+        thread::spawn(move || {
+            let _ = pipes(&server_pipe, registry, 1000);
+        });
+        let mut connected = false;
+        for _ in 0..40 {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(0x40000000)
+                .open(&pipe_name)
+            {
+                drop(f);
+                connected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(connected, "pipe server did not start");
+        for _ in 0..5 {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(0x40000000)
+                .open(&pipe_name)
+            {
+                drop(f);
+            }
+        }
+        let mut client = membus_agent_registry::client::Client::connect(&pipe_name, 2000).unwrap();
+        let res = client
+            .exchange(6, &obj(vec![("op", st("health"))]))
+            .unwrap();
+        assert!(res.get("epoch").n().is_some());
+    }
 }

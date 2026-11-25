@@ -197,6 +197,21 @@ mod framing_tests {
         assert_eq!(c.request, 2);
     }
     #[test]
+    fn exchange_before_preserves_explicit_wire_deadline_ms() {
+        let (mut c, sent) = peer(vec![bytes(&response(5, 1, 0, br#"{"ok":true}"#))], false);
+        let req = obj(vec![
+            ("op", st("get")),
+            ("id", st("agent-1")),
+            ("deadline_ms", crate::json::num(40000)),
+        ]);
+        let until = Instant::now() + Duration::from_millis(500);
+        assert!(c.exchange_before(5, &req, until).is_ok());
+        let wire = sent.borrow();
+        let payload = std::str::from_utf8(&wire[17..]).unwrap();
+        let decoded = crate::json::parse_response(payload).unwrap();
+        assert_eq!(decoded.get("deadline_ms").n(), Some(40000));
+    }
+    #[test]
     fn unlisted_refusal_retains_full_numeric_code() {
         let (mut c, _) = peer(vec![bytes(&response(2, 1, u16::MAX, br#"{"error":"future"}"#)), bytes(&response(5, 2, 0, b"{}"))], false);
         let error = c.exchange(2, &request()).unwrap_err();
@@ -456,7 +471,7 @@ impl Client {
         self.stream.until = until;
         self.stream.budget()?;
         let mut request = request.clone();
-        if opcode != 1 {
+        if opcode != 1 && request.get("deadline_ms").is_null() {
             request.put(
                 "deadline_ms",
                 crate::json::num(

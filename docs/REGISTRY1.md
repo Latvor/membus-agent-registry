@@ -7,8 +7,8 @@ and Job Object work is prior identity work; this diagnostic registry supplies no
 tree ownership, kill authority or exclusivity guarantee. Runtime loop entries
 remain the runtime's responsibility.
 
-Windows, Rust standard library and Win32 FFI; no third-party dependencies. The
-Python client uses its standard library. The Rust daemon's storage backend uses
+Windows, Rust standard library and Win32 FFI; no third-party dependencies.
+The Rust daemon's storage backend uses
 the public `membus::client::Client`, pinned to an exact published Git revision in
 Cargo.toml/Cargo.lock. Fetch that dependency once, then build offline/locked.
 Native pipe access allows current user and SYSTEM;
@@ -21,8 +21,8 @@ CLI: `serve pipe ADDRESS --membus-pipe PIPE NAMESPACE`; `register ID PID [SOCKET
 `--tags-json`, `--registration-id`, `--op-id`, `--expected-revision`, `--codec-id`.
 `unregister ID` uses REGISTRY_CALLER_PID when explicit PID is absent. Native hooks
 are caller-owned adapters that pass their native host identity, not the hook PID.
-The Rust library exports Client and the Python library exports Client/Refusal.
-The wire and generic Rust/Python calls use `caller` when registration_id is
+The Rust library exports Client and Refusal.
+The wire and generic Rust calls use `caller` when registration_id is
 omitted, for both host and launcher. The CLI supplies `launcher` for an omitted
 launcher ID; an omitted host ID still uses `caller`. Thus omitted-ID CLI calls
 join separate contributions while generic calls address one contribution.
@@ -50,7 +50,6 @@ Refusals:1 version,2 unsupported,3 malformed,4 too_large,5 deadline,6 busy,
 Backing refusals20 cursor_expired,21 invalid_cursor,22 snapshot_full,
 23 resume_gap and24 subscription_missing retain their backing
 numbers; callers must treat refused capture as incomplete rather than empty.
-The Python consumer may report these numeric errors without named categories.
 The Rust client keeps its `io::Result` interface. For a complete associated
 decoded refusal, `client::Refusal::from_error(&error)` borrows the numeric
 `code()` and decoded `detail()` without parsing error text. Display remains
