@@ -4,16 +4,14 @@ use super::{
     State,
 };
 use crate::{
-    boundaries::{
-        backend::{self, kv_code},
-        native::Process,
-    },
+    platform::native::Process,
     protocol::{
         json::{self, arr, num, obj, parse, st, J},
         reply, ERR_CAPACITY, ERR_DEADLINE, ERR_INCOMPLETE, ERR_MALFORMED, ERR_NOT_REGISTERED,
         ERR_TOO_LARGE, ERR_UNAVAILABLE, MAX_FRAME, MAX_TAGS, OP_BY_PROCESS, OP_COUNTS, OP_LIST,
         OP_SUBSCRIBE, OP_UNSUBSCRIBE,
     },
+    store::{self, kv_code},
 };
 use membus::client::Deadline;
 use std::{
@@ -422,8 +420,8 @@ fn d(until: Instant) -> Result<Deadline, u16> {
     })
 }
 
-fn connect(path: &str, until: Instant, subscriptions: bool) -> Result<backend::Kv, u16> {
-    backend::Kv::connect_m3(path, until, subscriptions).map_err(kv_code)
+fn connect(path: &str, until: Instant, subscriptions: bool) -> Result<store::Kv, u16> {
+    store::Kv::connect_m3(path, until, subscriptions).map_err(kv_code)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -556,7 +554,7 @@ pub(super) fn fetch_head_entry(
     id: &str,
     until: Instant,
 ) -> Result<(u64, Option<HeadEntry>), u16> {
-    let mut kv = backend::Kv::connect_read(pipe, until).map_err(kv_code)?;
+    let mut kv = store::Kv::connect_read(pipe, until).map_err(kv_code)?;
     let epoch = kv.epoch();
     let value = kv
         .client_mut()

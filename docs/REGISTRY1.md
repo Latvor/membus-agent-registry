@@ -185,8 +185,8 @@ do not establish installed/default adoption. Compatible store release, explicit
 SDK/adopter joins, capacity and caller enrollment/reconciliation remain required.
 
 Implementation references: [crate facade](../src/lib.rs),
-[registry core](../src/domain/mod.rs),
-[derived views and subscriptions](../src/domain/views.rs),
+[registry core](../src/registry/mod.rs),
+[derived views and subscriptions](../src/registry/views.rs),
 [wire protocol](../src/protocol/mod.rs), and the
-[Rust client](../src/boundaries/client.rs). These describe the built source; the operating
+[Rust client](../src/client/mod.rs). These describe the built source; the operating
 and adoption limits above remain separate.

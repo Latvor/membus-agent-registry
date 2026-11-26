@@ -23,8 +23,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[allow(dead_code)]
-#[path = "../src/daemon/transport.rs"]
-mod transport;
+#[path = "../src/daemon/listener.rs"]
+mod listener;
 struct Owned(Child);
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -588,7 +588,7 @@ fn actual_cli_and_hint_helper_use_committed_head_and_pinned_pages() {
     let address = service.clone();
     let held = r.clone();
     std::thread::spawn(move || {
-        let _ = transport::pipes(&address, held, 5000);
+        let _ = listener::pipes(&address, held, 5000);
     });
     let _ready = membus_agent_registry::client::Client::connect(&service, 5000).unwrap();
     drop(_ready);
@@ -942,7 +942,7 @@ fn accepted_depth_and_representation_cross_real_reply_wrappers() {
     let service = address.clone();
     let held = r.clone();
     std::thread::spawn(move || {
-        let _ = transport::pipes(&service, held, 5000);
+        let _ = listener::pipes(&service, held, 5000);
     });
     let mut client = membus_agent_registry::client::Client::connect(&address, 5000).unwrap();
     let tags = format!("{{\"n\":{}0{}}}", "[".repeat(63), "]".repeat(63));
@@ -1043,7 +1043,7 @@ fn failed_transport_reply_retains_token_and_ordinary_timer_cancels() {
     let service = address.clone();
     let held = r.clone();
     std::thread::spawn(move || {
-        let _ = transport::pipes(&service, held, 5000);
+        let _ = listener::pipes(&service, held, 5000);
     });
     let block = Arc::new(AtomicBool::new(true));
     let attempted = Arc::new(AtomicBool::new(false));
@@ -1436,7 +1436,7 @@ fn late_handoff_preserves_failed_cancel_and_never_resurrects_removed_token() {
     let service = address.clone();
     let held = r.clone();
     std::thread::spawn(move || {
-        let _ = transport::pipes(&service, held, 5000);
+        let _ = listener::pipes(&service, held, 5000);
     });
     let mut bus = f.bus();
     for refused in [true, false] {

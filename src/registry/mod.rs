@@ -3,10 +3,7 @@ pub(crate) mod pending;
 pub(crate) mod views;
 
 use crate::{
-    boundaries::{
-        backend::{self, kv_code},
-        native::{self, Process},
-    },
+    platform::native::{self, Process},
     protocol::{
         json::{self, arr, num, obj, parse, st, J},
         sha256_hex, ERR_CAPACITY, ERR_CONFLICT, ERR_DEADLINE, ERR_DEDUP_FULL, ERR_INCOMPLETE,
@@ -15,6 +12,7 @@ use crate::{
         OP_COUNTS, OP_GET, OP_HEALTH, OP_HELLO, OP_LIST, OP_REGISTER, OP_REGISTER_LAUNCHER,
         OP_SUBSCRIBE, OP_UNREGISTER, OP_UNSUBSCRIBE,
     },
+    store::{self, kv_code},
 };
 use std::{
     collections::HashMap,
@@ -342,7 +340,7 @@ impl Registry {
             views::representation(id, &self.namespace, record).map_err(|_| ERR_INCOMPLETE)?;
             return Ok(());
         }
-        let mut kv = backend::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
+        let mut kv = store::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
         if let Some((version, bytes)) = kv
             .get(&self.namespace, &format!("head/{}", key(id)), timeout)
             .map_err(kv_code)?
@@ -440,7 +438,7 @@ impl Registry {
                 Ok(n.min(u32::MAX as u128) as u32)
             }
         };
-        let mut kv = backend::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
+        let mut kv = store::Kv::connect(&self.kv_pipe, remaining()?).map_err(kv_code)?;
         // Immutable revision envelope is prepared before the conditional head publication.
         // Readers resolve committed events through the head; an orphan envelope is pending.
         let envelope = format!(
@@ -511,7 +509,7 @@ impl Registry {
                         remaining().unwrap_or(1),
                     )
                 } else {
-                    backend::Kv::connect(&self.kv_pipe, remaining().unwrap_or(1)).and_then(
+                    store::Kv::connect(&self.kv_pipe, remaining().unwrap_or(1)).and_then(
                         |mut next| {
                             next.get(
                                 &self.namespace,

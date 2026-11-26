@@ -35,7 +35,7 @@ pub struct Kv {
 }
 // Unified KV1 transport frame offer across point reads, conditional mutations,
 // and 1 MiB M3 prefix scan pages. Registry/1 ingress and record admission
-// bounds remain enforced independently by MAX_FRAME and domain::views::representation.
+// bounds remain enforced independently by MAX_FRAME and registry::views::representation.
 const KV_FRAME: usize = membus::MAX_FRAME;
 fn deadline(timeout: u32) -> Deadline {
     Deadline {

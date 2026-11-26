@@ -2,12 +2,12 @@
 //! Unknown sends are read-reconciled, never automatically replayed.
 use super::{ident, key, membership_state, number, retire_watch_id, views, Registry, State};
 use crate::{
-    boundaries::backend::{self, kv_code},
     protocol::{
         json::{self, arr, st, J},
         sha256_hex, ERR_CAPACITY, ERR_DEADLINE, ERR_INCOMPLETE, ERR_IO_FAILED_UNCERTAIN,
         ERR_OP_ID_MISMATCH, ERR_RETRY_WINDOW_EXPIRED,
     },
+    store::{self, kv_code},
 };
 #[cfg(feature = "m3-test-hooks")]
 use crate::protocol::json::{num, obj};
@@ -140,8 +140,8 @@ impl PublicationSpec {
             charge,
         })
     }
-    fn connect(self, r: &Registry, until: Instant) -> Result<(Publication, backend::Kv), u16> {
-        let kv = backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?;
+    fn connect(self, r: &Registry, until: Instant) -> Result<(Publication, store::Kv), u16> {
+        let kv = store::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?;
         let envelope = kv
             .prepare_cas(
                 &r.namespace,
@@ -203,7 +203,7 @@ impl Publication {
         ])
     }
     fn send(
-        kv: &mut backend::Kv,
+        kv: &mut store::Kv,
         attempt: &mut Attempt,
         r: &Registry,
         bytes: usize,
@@ -258,12 +258,12 @@ impl Publication {
     pub fn drive(
         &mut self,
         r: &Registry,
-        kv: Option<backend::Kv>,
+        kv: Option<store::Kv>,
         until: Instant,
     ) -> Result<Progress, u16> {
         let mut kv = match kv {
             Some(existing) => existing,
-            None => backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?,
+            None => store::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?,
         };
         let current = kv
             .get(

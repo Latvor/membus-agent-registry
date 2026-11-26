@@ -1,5 +1,5 @@
 //! Reusable std-only Rust registry/1 client. One caller owns its connection.
-use super::pipe_io::Pipe;
+use crate::transport::pipe_io::Pipe;
 use crate::protocol::{
     frame,
     json::{self, obj, st, J},

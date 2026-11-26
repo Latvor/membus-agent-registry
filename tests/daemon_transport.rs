@@ -1,6 +1,6 @@
-//! Offline daemon transport disconnect-resilience tests (TCP loopback and Windows named pipe).
-#[path = "../src/daemon/transport.rs"]
-mod transport;
+//! Offline daemon listener disconnect-resilience tests (TCP loopback and Windows named pipe).
+#[path = "../src/daemon/listener.rs"]
+mod listener;
 
 use membus_agent_registry::{
     json::{obj, st},
@@ -24,7 +24,7 @@ fn tcp_server_survives_immediate_client_disconnect() {
     let addr_str = addr.to_string();
     let server_addr = addr_str.clone();
     thread::spawn(move || {
-        let _ = transport::tcp(&server_addr, registry, 1000);
+        let _ = listener::tcp(&server_addr, registry, 1000);
     });
     let mut ready = false;
     for _ in 0..40 {
@@ -66,7 +66,7 @@ fn pipe_server_survives_immediate_client_disconnect() {
     );
     let server_pipe = pipe_name.clone();
     thread::spawn(move || {
-        let _ = transport::pipes(&server_pipe, registry, 1000);
+        let _ = listener::pipes(&server_pipe, registry, 1000);
     });
     let mut connected = false;
     for _ in 0..40 {

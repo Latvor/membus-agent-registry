@@ -43,8 +43,11 @@ resident storage or continuing service lifetime.
 ## Source and test layout
 
 - `src/lib.rs` — public crate facade preserving top-level re-exports (`Registry`, `SubscriptionReply`, `client`, `json`, `native`, `pipe_io`, `frame`, `reply`, `sha256_hex`, `MAX_FRAME`, `MAX_TAGS`).
-- `src/domain/` — core registry lifecycle (`mod.rs`), derived views, queries, summaries, and subscription tracking (`views.rs`), and pending kernel-down publication reconciliation (`pending.rs`).
+- `src/registry/` — core registry lifecycle (`mod.rs`), derived views, queries, summaries, and subscription tracking (`views.rs`), and pending kernel-down publication reconciliation (`pending.rs`).
 - `src/protocol/` — Registry/1 opcodes, refusal codes, frame encoding, SHA-256 helper (`mod.rs`), and strict JSON AST/codec (`json.rs`).
-- `src/boundaries/` — outbound `membus` KV adapter (`backend.rs`), Registry/1 client SDK (`client.rs`), Windows process/mutex FFI (`native.rs`), and Windows overlapped named-pipe I/O (`pipe_io.rs`).
-- `src/daemon/` and `src/main.rs` — binary-only CLI parser (`cli.rs`), TCP/named-pipe listener framing (`transport.rs`), and thin daemon entrypoint (`main.rs`).
-- `tests/` — unified external test tree covering wire protocol (`protocol.rs`), core domain and backend error mapping (`domain_core.rs`), derived views and subscription state (`views.rs`), CLI syntax admission (`cli_admission.rs`), daemon transport disconnect resilience (`daemon_transport.rs`), and live-resident Windows receiving suites (`shared_backend.rs`, `m3.rs`, `m3_receiving.rs`). Inline `#[cfg(test)]` suites in `src/` are limited strictly to private white-box mock-transport and Win32 FFI completion tests in `src/boundaries/client.rs` and `src/boundaries/pipe_io.rs`, with no duplicated behavioral test homes across `src/` and `tests/`.
+- `src/store/` — outbound `membus` KV repository policy (`mod.rs`).
+- `src/client/` — published Registry/1 client SDK (`mod.rs`).
+- `src/transport/` — Windows overlapped named-pipe IPC (`mod.rs`, `pipe_io.rs`).
+- `src/platform/` — Windows process, handle, security-identifier, and singleton FFI (`mod.rs`, `native.rs`).
+- `src/daemon/` and `src/main.rs` — binary-only CLI parser (`cli.rs`), TCP/named-pipe server listeners (`listener.rs`), and thin daemon entrypoint (`main.rs`).
+- `tests/` — unified external test tree covering wire protocol (`protocol.rs`), core registry and store error mapping (`domain_core.rs`), derived views and subscription state (`views.rs`), CLI syntax admission (`cli_admission.rs`), daemon listener disconnect resilience (`daemon_transport.rs`), and live-resident Windows receiving suites (`shared_backend.rs`, `m3.rs`, `m3_receiving.rs`). Inline `#[cfg(test)]` suites in `src/` are limited strictly to private white-box mock-transport and Win32 FFI completion tests in `src/client/mod.rs` and `src/transport/pipe_io.rs`, with no duplicated behavioral test homes across `src/` and `tests/`.

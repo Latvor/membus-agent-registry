@@ -1,3 +1,3 @@
-//! Binary-only daemon CLI and transport listener modules.
+//! Binary-only daemon CLI and server listener modules.
 pub mod cli;
-pub mod transport;
+pub mod listener;

@@ -1,6 +1,6 @@
 mod daemon;
 
-use daemon::{cli, transport};
+use daemon::{cli, listener};
 use membus_agent_registry::{frame, native, Registry};
 use std::{env, io};
 
@@ -21,8 +21,8 @@ fn main() -> io::Result<()> {
                 registry.epoch
             );
             match transport {
-                cli::Transport::Tcp => transport::tcp(&address, registry, 5000),
-                cli::Transport::Pipe => transport::pipes(&address, registry, 5000),
+                cli::Transport::Tcp => listener::tcp(&address, registry, 5000),
+                cli::Transport::Pipe => listener::pipes(&address, registry, 5000),
             }
         }
         cli::Command::Golden(value) => {
