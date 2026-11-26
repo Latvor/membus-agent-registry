@@ -38,7 +38,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -85,6 +85,37 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const MAX_TAGS: usize = 65536;
+
+// Registry/1 wire opcodes.
+pub(crate) const OP_HELLO: u8 = 1;
+pub(crate) const OP_REGISTER: u8 = 2;
+pub(crate) const OP_UNREGISTER: u8 = 3;
+pub(crate) const OP_REGISTER_LAUNCHER: u8 = 4;
+pub(crate) const OP_GET: u8 = 5;
+pub(crate) const OP_HEALTH: u8 = 6;
+pub(crate) const OP_BY_PROCESS: u8 = 7;
+pub(crate) const OP_LIST: u8 = 8;
+pub(crate) const OP_COUNTS: u8 = 9;
+pub(crate) const OP_SUBSCRIBE: u8 = 10;
+pub(crate) const OP_UNSUBSCRIBE: u8 = 11;
+
+// Registry/1 wire refusal codes.
+pub(crate) const ERR_VERSION: u16 = 1;
+pub(crate) const ERR_UNSUPPORTED: u16 = 2;
+pub(crate) const ERR_MALFORMED: u16 = 3;
+pub(crate) const ERR_TOO_LARGE: u16 = 4;
+pub(crate) const ERR_DEADLINE: u16 = 5;
+pub(crate) const ERR_CAPACITY: u16 = 7;
+pub(crate) const ERR_CONFLICT: u16 = 12;
+pub(crate) const ERR_RETRY_WINDOW_EXPIRED: u16 = 13;
+pub(crate) const ERR_OP_ID_MISMATCH: u16 = 14;
+pub(crate) const ERR_IO_FAILED_UNCERTAIN: u16 = 16;
+pub(crate) const ERR_PENDING_TIMEOUT_UNCERTAIN: u16 = 17;
+pub(crate) const ERR_DEDUP_FULL: u16 = 18;
+pub(crate) const ERR_NOT_REGISTERED: u16 = 1001;
+pub(crate) const ERR_PROCESS_UNKNOWN: u16 = 1002;
+pub(crate) const ERR_UNAVAILABLE: u16 = 1003;
+pub(crate) const ERR_INCOMPLETE: u16 = 1004;
 pub fn frame(op: u8, id: u64, payload: &[u8]) -> Vec<u8> {
     let mut b = vec![];
     b.extend(1u16.to_le_bytes());
@@ -149,11 +180,15 @@ fn kv_code(e: membus::client::Error) -> u16 {
         Error::Refused(r) => r.code,
         Error::Uncertain { cause, .. } => match *cause {
             Error::Refused(r) => r.code,
-            Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => 17,
-            _ => 16,
+            Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                ERR_PENDING_TIMEOUT_UNCERTAIN
+            }
+            _ => ERR_IO_FAILED_UNCERTAIN,
         },
-        Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => 17,
-        _ => 1003,
+        Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            ERR_PENDING_TIMEOUT_UNCERTAIN
+        }
+        _ => ERR_UNAVAILABLE,
     }
 }
 #[cfg(test)]
@@ -239,7 +274,7 @@ fn check_observations<'a>(
 ) -> Result<(), u16> {
     let (ids, _, bytes) = observation_usage(pairs);
     if ids > OBSERVATION_IDS || bytes > OBSERVATION_BYTES {
-        Err(7)
+        Err(ERR_CAPACITY)
     } else {
         Ok(())
     }
@@ -278,7 +313,7 @@ struct Watch {
     ids: Vec<String>,
 }
 struct State {
-    m3: m3::Views,
+    m3: m3::M3State,
     records: HashMap<String, (u64, J)>,
     generation: u64,
     watch: HashMap<(u32, u64), Watch>,
@@ -291,9 +326,12 @@ struct State {
     wait_errors: u64,
     retry_after: Instant,
 }
+#[cfg(feature = "m3-test-hooks")]
+pub type M3TestHook = Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>;
+
 pub struct Registry {
     #[cfg(feature = "m3-test-hooks")]
-    m3_hook: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>>>,
+    m3_hook: Mutex<Option<M3TestHook>>,
     kv_pipe: String,
     namespace: String,
     poll_lock: Mutex<()>,
@@ -306,10 +344,10 @@ fn persisted_replay(s: &State, id: &str, opid: &str, fingerprint: &str) -> Optio
         return None;
     }
     if record.get("last_request_fingerprint").is_null() {
-        return Some(error(1004, "legacy_operation_fingerprint_unavailable"));
+        return Some(error(ERR_INCOMPLETE, "legacy_operation_fingerprint_unavailable"));
     }
     if record.get("last_request_fingerprint").s() != fingerprint {
-        return Some(error(14, "op_id_mismatch"));
+        return Some(error(ERR_OP_ID_MISMATCH, "op_id_mismatch"));
     }
     Some((
         0,
@@ -331,11 +369,7 @@ impl SubscriptionReply {
     pub fn sent(mut self) {
         self.sent = true;
         if let Ok(mut s) = self.registry.state.lock() {
-            if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
-                if *owner == m3::SubscriptionOwner::InFlight {
-                    *owner = m3::SubscriptionOwner::HandedOff;
-                }
-            }
+            s.m3.subscriptions.complete_handoff(&self.token);
         }
         let _ = self.registry.m3_seam("after_subscription_handoff");
     }
@@ -344,10 +378,7 @@ impl Drop for SubscriptionReply {
     fn drop(&mut self) {
         if !self.sent {
             if let Ok(mut s) = self.registry.state.lock() {
-                if let Some(owner) = s.m3.subscriptions.get_mut(&self.token) {
-                    *owner = m3::SubscriptionOwner::Cleanup;
-                    s.m3.cleanup_after = Instant::now();
-                }
+                s.m3.subscriptions.abort_handoff(&self.token);
             }
         }
     }
@@ -375,7 +406,7 @@ impl Registry {
         Ok(())
     }
     #[cfg(feature = "m3-test-hooks")]
-    pub fn set_m3_test_hook(&self, hook: Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>) {
+    pub fn set_m3_test_hook(&self, hook: M3TestHook) {
         *self.m3_hook.lock().unwrap() = Some(hook);
     }
     #[cfg(feature = "m3-test-hooks")]
@@ -383,27 +414,20 @@ impl Registry {
         {
             let mut s = self.state.lock().unwrap();
             s.retry_after = Instant::now();
-            s.m3.cleanup_after = Instant::now();
+            s.m3.subscriptions.cleanup_after = Instant::now();
         }
         self.poll();
     }
     #[cfg(feature = "m3-test-hooks")]
     pub fn m3_test_tokens(&self) -> Vec<[u8; 16]> {
-        self.state
-            .lock()
-            .unwrap()
-            .m3
-            .subscriptions
-            .keys()
-            .copied()
-            .collect()
+        self.state.lock().unwrap().m3.subscriptions.tokens()
     }
     #[cfg(feature = "m3-test-hooks")]
     pub fn m3_test_evict(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
         s.records.remove(id);
         s.generation = s.generation.wrapping_add(1);
-        s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
+        s.m3.rebuild.refresh_after = Instant::now() + Duration::from_secs(60);
     }
     #[cfg(feature = "m3-test-hooks")]
     pub fn m3_test_cached_revision(&self, id: &str) -> Option<u64> {
@@ -453,7 +477,7 @@ impl Registry {
             poll_lock: Mutex::new(()),
             epoch: (ms << 16) ^ std::process::id() as u64,
             state: Mutex::new(State {
-                m3: m3::Views::default(),
+                m3: m3::M3State::default(),
                 records: HashMap::new(),
                 generation: 0,
                 watch: HashMap::new(),
@@ -480,7 +504,7 @@ impl Registry {
     fn load(&self, s: &mut State, id: &str, timeout: u32) -> Result<(), u16> {
         if let Some((_, record)) = s.records.get(id) {
             m3::validate(id, record)?;
-            m3::representation(id, &self.namespace, record).map_err(|_| 1004u16)?;
+            m3::representation(id, &self.namespace, record).map_err(|_| ERR_INCOMPLETE)?;
             return Ok(());
         }
         let mut kv = backend::Kv::connect(&self.kv_pipe, timeout).map_err(kv_code)?;
@@ -488,10 +512,10 @@ impl Registry {
             .get(&self.namespace, &format!("head/{}", key(id)), timeout)
             .map_err(kv_code)?
         {
-            let raw = std::str::from_utf8(&bytes).map_err(|_| 1004u16)?;
-            let record = json::parse_record(raw).map_err(|_| 1004u16)?;
+            let raw = std::str::from_utf8(&bytes).map_err(|_| ERR_INCOMPLETE)?;
+            let record = json::parse_record(raw).map_err(|_| ERR_INCOMPLETE)?;
             m3::validate(id, &record)?;
-            m3::representation(id, &self.namespace, &record).map_err(|_| 1004u16)?;
+            m3::representation(id, &self.namespace, &record).map_err(|_| ERR_INCOMPLETE)?;
             if s.records.len() >= 2000
                 || s.records
                     .values()
@@ -500,7 +524,7 @@ impl Registry {
                     + raw.len()
                     > 32 * 1024 * 1024
             {
-                return Err(7);
+                return Err(ERR_CAPACITY);
             }
             s.records.insert(id.to_string(), (version, record));
             s.generation = s.generation.wrapping_add(1);
@@ -524,7 +548,7 @@ impl Registry {
             .map(|(_, r)| number(r, "revision"))
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or(7u16)?;
+            .ok_or(ERR_CAPACITY)?;
         record.put("revision", num(revision));
         record.put("epoch", num(self.epoch));
         record.put(
@@ -556,7 +580,7 @@ impl Registry {
         if retained + size > 32 * 1024 * 1024
             || s.logical_bytes + 2 * size as u64 > 128 * 1024 * 1024
         {
-            return Err(7);
+            return Err(ERR_CAPACITY);
         }
         Ok(record)
     }
@@ -576,7 +600,7 @@ impl Registry {
         let remaining = || -> Result<u32, u16> {
             let n = until.saturating_duration_since(Instant::now()).as_millis();
             if n == 0 {
-                Err(5)
+                Err(ERR_DEADLINE)
             } else {
                 Ok(n.min(u32::MAX as u128) as u32)
             }
@@ -598,7 +622,7 @@ impl Registry {
             0,
             &format!("{opid}:envelope"),
         )
-        .map_err(|_| 7u16)?;
+        .map_err(|_| ERR_CAPACITY)?;
         kv.prepare_cas(
             &self.namespace,
             &format!("head/{}", key(id)),
@@ -606,13 +630,13 @@ impl Registry {
             s.records.get(id).map(|(v, _)| *v).unwrap_or(0),
             &format!("{opid}:head"),
         )
-        .map_err(|_| 7u16)?;
+        .map_err(|_| ERR_CAPACITY)?;
         let existing = kv
             .get(&self.namespace, &envelope, remaining()?)
             .map_err(kv_code)?;
         if let Some((_, value)) = existing {
             if value != bytes.as_bytes() {
-                return Err(12);
+                return Err(ERR_CONFLICT);
             }
         } else {
             // Charge attempted logical writes, including failed/uncertain publication.
@@ -686,7 +710,7 @@ impl Registry {
                     } else {
                         s.records.remove(id);
                         s.generation = s.generation.wrapping_add(1);
-                        return Err(1004);
+                        return Err(ERR_INCOMPLETE);
                     }
                 } else {
                     s.records.remove(id);
@@ -736,7 +760,7 @@ impl Registry {
     fn poll_locked(&self) {
         let need_rebuild = {
             let s = self.state.lock().unwrap();
-            if Instant::now() >= s.m3.refresh_after {
+            if Instant::now() >= s.m3.rebuild.refresh_after {
                 Some(s.generation)
             } else {
                 None
@@ -753,9 +777,7 @@ impl Registry {
                 if let Err(code) = fetched
                     .and_then(|(epoch, records)| self.apply_rebuild(&mut s, epoch, records))
                 {
-                    s.m3.complete = false;
-                    s.m3.last_error = code;
-                    s.m3.refresh_after = Instant::now() + Duration::from_secs(5);
+                    s.m3.rebuild.record_background_failure(code);
                 }
             }
         }
@@ -818,12 +840,12 @@ impl Registry {
                     Ok(pending::Progress::Rebase) => {}
                     Ok(pending::Progress::Pending(code)) | Err(code) => {
                         let mut s = self.state.lock().unwrap();
-                        s.m3.down_error = code;
+                        s.m3.rebuild.down_error = code;
                         s.retry_after = Instant::now() + Duration::from_secs(1);
                         // On backend-wide timeout or store unavailability, stop the batch
                         // immediately instead of spinning N * 500ms against an unreachable store.
                         // Per-record errors (6/1004/14/16/etc.) allow healthy siblings to settle.
-                        if matches!(code, 5 | 1003) {
+                        if matches!(code, ERR_DEADLINE | ERR_UNAVAILABLE) {
                             break 'pending;
                         }
                     }
@@ -848,7 +870,7 @@ impl Registry {
         raw: &[u8],
     ) -> (u16, J, Option<SubscriptionReply>) {
         let (code, value) = self.dispatch_inner(opcode, raw, true);
-        let guard = if opcode == 10 && code == 0 {
+        let guard = if opcode == OP_SUBSCRIBE && code == 0 {
             m3::reply_token(&value).ok().map(|token| SubscriptionReply {
                 registry: self.clone(),
                 token,
@@ -863,11 +885,11 @@ impl Registry {
         let started = Instant::now();
         let mut request = match std::str::from_utf8(raw).ok().and_then(|x| parse(x).ok()) {
             Some(J::Obj(o)) => J::Obj(o),
-            _ => return error(3, "malformed"),
+            _ => return error(ERR_MALFORMED, "malformed"),
         };
-        if opcode == 1 {
+        if opcode == OP_HELLO {
             if request.get("protocol").s() != "membus.registry/1" {
-                return error(1, "incompatible_version");
+                return error(ERR_VERSION, "incompatible_version");
             }
             return (
                 0,
@@ -901,44 +923,46 @@ impl Registry {
         let op = op_name.as_str();
         for field in ["creation_filetime", "expected_revision"] {
             if !request.get(field).is_null() && request.get(field).n().is_none() {
-                return error(3, "integer_field_type");
+                return error(ERR_MALFORMED, "integer_field_type");
             }
         }
         let expected = match op {
-            "register" => 2,
-            "unregister" => 3,
-            "register_launcher" => 4,
-            "get" => 5,
-            "health" => 6,
-            "inspect_host" => 5,
-            "by_process" => 7,
-            "list" => 8,
-            "counts" => 9,
-            "subscribe" => 10,
-            "unsubscribe" => 11,
-            _ => return error(2, "unsupported"),
+            "register" => OP_REGISTER,
+            "unregister" => OP_UNREGISTER,
+            "register_launcher" => OP_REGISTER_LAUNCHER,
+            "get" => OP_GET,
+            "health" => OP_HEALTH,
+            "inspect_host" => OP_GET,
+            "by_process" => OP_BY_PROCESS,
+            "list" => OP_LIST,
+            "counts" => OP_COUNTS,
+            "subscribe" => OP_SUBSCRIBE,
+            "unsubscribe" => OP_UNSUBSCRIBE,
+            _ => return error(ERR_UNSUPPORTED, "unsupported"),
         };
         if opcode != expected {
-            return error(3, "opcode_mismatch");
+            return error(ERR_MALFORMED, "opcode_mismatch");
         }
         let budget = match request.get("deadline_ms").n() {
             Some(n) if n > 0 && n <= 30000 => n,
-            _ => return error(5, "deadline"),
+            _ => return error(ERR_DEADLINE, "deadline"),
         };
         let mut s = loop {
             match self.state.try_lock() {
                 Ok(s) => break s,
-                Err(std::sync::TryLockError::Poisoned(_)) => return error(1003, "unavailable"),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return error(ERR_UNAVAILABLE, "unavailable")
+                }
                 Err(_) => {
                     if started.elapsed().as_millis() >= budget as u128 {
-                        return error(5, "deadline");
+                        return error(ERR_DEADLINE, "deadline");
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
         };
         if started.elapsed().as_millis() >= budget as u128 {
-            return error(5, "deadline");
+            return error(ERR_DEADLINE, "deadline");
         }
         let timeout = (budget as u32)
             .saturating_sub(started.elapsed().as_millis() as u32)
@@ -946,6 +970,7 @@ impl Registry {
         if op == "health" {
             let (observed_ids, observed_pairs, observation_bytes) =
                 observation_usage(observation_pairs(&s));
+            let (tracked_subscriptions, subscription_cleanup_owed) = s.m3.subscriptions.health();
             return (
                 0,
                 obj(vec![
@@ -962,18 +987,18 @@ impl Registry {
                     ("coverage", st("registered_only")),
                     (
                         "restart_reconciliation",
-                        st(if s.m3.complete {
+                        st(if s.m3.rebuild.complete {
                             "complete"
                         } else {
                             "incomplete"
                         }),
                     ),
-                    ("reconciliation_error", num(s.m3.last_error)),
+                    ("reconciliation_error", num(s.m3.rebuild.last_error)),
                     (
                         "pending_down_records",
                         num(s.pending_down.values().map(Vec::len).sum::<usize>()),
                     ),
-                    ("last_down_error", num(s.m3.down_error)),
+                    ("last_down_error", num(s.m3.rebuild.down_error)),
                     (
                         "pending_publication_attempts",
                         num(s.pending_attempts.len()),
@@ -982,26 +1007,20 @@ impl Registry {
                         "pending_publication_bytes",
                         num(s.pending_attempts.values().map(|p| p.charge).sum::<usize>()),
                     ),
-                    (
-                        "tracked_subscriptions",
-                        num(Self::subscription_health(&s).0),
-                    ),
-                    (
-                        "subscription_cleanup_owed",
-                        num(Self::subscription_health(&s).1),
-                    ),
+                    ("tracked_subscriptions", num(tracked_subscriptions)),
+                    ("subscription_cleanup_owed", num(subscription_cleanup_owed)),
                 ]),
             );
         }
-        if matches!(opcode, 7..=11) {
+        if let Some(m3_op) = m3::M3Op::from_opcode(opcode) {
             return match self.m3_dispatch(
                 &mut s,
-                opcode,
+                m3_op,
                 &request,
                 started + Duration::from_millis(budget),
             ) {
                 Ok(v) => {
-                    if opcode == 10 && transport {
+                    if m3_op == m3::M3Op::Subscribe && transport {
                         m3::arm_handoff(&mut s, &v);
                     }
                     (0, v)
@@ -1012,11 +1031,11 @@ impl Registry {
         let id_name = request.get("id").s().to_string();
         let id = id_name.as_str();
         if id.is_empty() || id.len() > 384 {
-            return error(3, "invalid_id");
+            return error(ERR_MALFORMED, "invalid_id");
         }
         let mut store_epoch = 0;
         let was_cached = s.records.contains_key(id);
-        let loaded = if opcode == 5 {
+        let loaded = if opcode == OP_GET {
             self.fresh_head(&mut s, id, started + Duration::from_millis(budget))
                 .map(|epoch| store_epoch = epoch)
         } else {
@@ -1027,14 +1046,14 @@ impl Registry {
         }
         if op == "get" || op == "inspect_host" {
             let Some((kv_version, record)) = s.records.get(id) else {
-                return error(1001, "not_registered");
+                return error(ERR_NOT_REGISTERED, "not_registered");
             };
             if request
                 .get("expected_revision")
                 .n()
                 .is_some_and(|n| n != number(record, "revision"))
             {
-                return error(12, "revision_conflict");
+                return error(ERR_CONFLICT, "revision_conflict");
             }
             let mut answer = record.clone();
             let identity = ident(record.get("process"));
@@ -1062,7 +1081,7 @@ impl Registry {
         }
         let req_pid = number(&request, "pid");
         if req_pid == 0 || req_pid > u32::MAX as u64 {
-            return error(1002, "process_unknown");
+            return error(ERR_PROCESS_UNKNOWN, "process_unknown");
         }
         if (op == "register" || op == "register_launcher")
             && request.get("creation_filetime").is_null()
@@ -1071,12 +1090,12 @@ impl Registry {
                 Ok(p) => {
                     put(&mut request, "creation_filetime", num(p.created));
                 }
-                Err(_) => return error(1002, "process_unknown"),
+                Err(_) => return error(ERR_PROCESS_UNKNOWN, "process_unknown"),
             }
         }
         let opid = request.get("op_id").s();
         if opid.is_empty() || opid.len() > 128 {
-            return error(3, "invalid_op_id");
+            return error(ERR_MALFORMED, "invalid_op_id");
         }
         let mut fp = request.clone();
         if let J::Obj(ref mut fields) = fp {
@@ -1093,7 +1112,7 @@ impl Registry {
             return if saved.fingerprint == fingerprint {
                 (0, saved.reply.clone())
             } else {
-                error(14, "op_id_mismatch")
+                error(ERR_OP_ID_MISMATCH, "op_id_mismatch")
             };
         }
         if s.dedup.len() >= 8192
@@ -1104,7 +1123,7 @@ impl Registry {
                 + 2 * MAX_FRAME
                 > 32 * 1024 * 1024
         {
-            return error(18, "dedup_full");
+            return error(ERR_DEDUP_FULL, "dedup_full");
         }
         // Unrecognized operations need a current validated base, including no-ops.
         // Recognized historical outcomes above deliberately retain their revision.
@@ -1119,7 +1138,7 @@ impl Registry {
         }
         let req_pid = number(&request, "pid");
         if req_pid == 0 || req_pid > u32::MAX as u64 {
-            return error(1002, "process_unknown");
+            return error(ERR_PROCESS_UNKNOWN, "process_unknown");
         }
         let asserted = request.get("creation_filetime").n();
         let process = if op == "unregister" {
@@ -1127,7 +1146,7 @@ impl Registry {
         } else {
             match Process::open(req_pid as u32, asserted) {
                 Ok(p) if matches!(p.ended(), Ok(false)) => Some(p),
-                _ => return error(1002, "process_unknown_or_not_live"),
+                _ => return error(ERR_PROCESS_UNKNOWN, "process_unknown_or_not_live"),
             }
         };
         let identity = if let Some(ref p) = process {
@@ -1137,23 +1156,23 @@ impl Registry {
         } else {
             match Process::open(req_pid as u32, None) {
                 Ok(p) => (p.pid, p.created),
-                Err(_) => return error(1002, "process_unknown"),
+                Err(_) => return error(ERR_PROCESS_UNKNOWN, "process_unknown"),
             }
         };
         if !request.get("registration_id").is_null()
             && !matches!(request.get("registration_id"), J::Str(_))
         {
-            return error(3, "registration_id_type");
+            return error(ERR_MALFORMED, "registration_id_type");
         }
         if !request.get("codec_id").is_null()
             && (!matches!(request.get("codec_id"), J::Str(_))
                 || request.get("codec_id").s().len() > 4096)
         {
-            return error(3, "codec_id_type_or_size");
+            return error(ERR_MALFORMED, "codec_id_type_or_size");
         }
         let registration = default_registration_id(op, request.get("registration_id").s());
         if registration.len() > 128 {
-            return error(3, "registration_id");
+            return error(ERR_MALFORMED, "registration_id");
         }
         let prior = s.records.get(id).map(|(_, r)| r.clone());
         if request
@@ -1161,7 +1180,7 @@ impl Registry {
             .n()
             .is_some_and(|x| x != prior.as_ref().map(|r| number(r, "revision")).unwrap_or(0))
         {
-            return error(12, "revision_conflict");
+            return error(ERR_CONFLICT, "revision_conflict");
         }
         let mut record = prior.clone().unwrap_or_else(|| {
             obj(vec![
@@ -1178,17 +1197,17 @@ impl Registry {
         let old_identity = ident(record.get("process"));
         if op == "unregister" {
             if prior.is_none() {
-                return error(1001, "not_registered");
+                return error(ERR_NOT_REGISTERED, "not_registered");
             }
             let mut contributions = record.get("registrations").a().to_vec();
             let Some(contribution) = contributions
                 .iter_mut()
                 .find(|x| x.get("registration_id").s() == registration)
             else {
-                return error(1001, "not_registered");
+                return error(ERR_NOT_REGISTERED, "not_registered");
             };
             if ident(contribution.get("process")) != identity {
-                return error(12, "identity_conflict");
+                return error(ERR_CONFLICT, "identity_conflict");
             }
             if contribution.get("state").s() == "down" {
                 let answer = obj(vec![
@@ -1241,21 +1260,21 @@ impl Registry {
             let tags = match request.get("tags_bytes") {
                 J::Null => "{}",
                 J::Str(s) => s.as_str(),
-                _ => return error(3, "tags_bytes_type"),
+                _ => return error(ERR_MALFORMED, "tags_bytes_type"),
             };
             if tags.len() > MAX_TAGS {
-                return error(4, "too_large");
+                return error(ERR_TOO_LARGE, "too_large");
             }
             let parsed = match parse(tags) {
                 Ok(J::Obj(v)) => J::Obj(v),
-                _ => return error(3, "tags_not_unambiguous_json_object"),
+                _ => return error(ERR_MALFORMED, "tags_not_unambiguous_json_object"),
             };
             let socket = request.get("socket").clone();
             if !socket.is_null() && (socket.s().is_empty() || socket.s().len() > 4096) {
-                return error(3, "socket");
+                return error(ERR_MALFORMED, "socket");
             }
             if prior.is_none() && s.records.len() >= 2000 {
-                return error(7, "capacity");
+                return error(ERR_CAPACITY, "capacity");
             }
             let former_hosts: std::collections::BTreeSet<_> = record
                 .get("registrations")
@@ -1269,10 +1288,10 @@ impl Registry {
             // A first host join has no former host identity to supersede.
             if op == "register" && !former_hosts.is_empty() {
                 if former_hosts.iter().any(|v| physical(*v) != "down") {
-                    return error(12, "live_or_unknown_host_conflict");
+                    return error(ERR_CONFLICT, "live_or_unknown_host_conflict");
                 }
                 let Some(next_generation) = number(&record, "generation").checked_add(1) else {
-                    return error(7, "generation_capacity");
+                    return error(ERR_CAPACITY, "generation_capacity");
                 };
                 put(&mut record, "generation", num(next_generation));
                 let retained = record
@@ -1326,7 +1345,7 @@ impl Registry {
                     return (0, answer);
                 }
                 if request.get("expected_revision").n().is_none() {
-                    return error(12, "registration_conflict");
+                    return error(ERR_CONFLICT, "registration_conflict");
                 }
                 contributions.retain(|r| r.get("registration_id").s() != registration);
             }
@@ -1394,7 +1413,7 @@ impl Registry {
             );
         }
         if started.elapsed().as_millis() >= budget as u128 {
-            return error(5, "deadline");
+            return error(ERR_DEADLINE, "deadline");
         }
         put(
             &mut record,
@@ -1518,7 +1537,7 @@ mod tests {
         );
         {
             let mut s = r.state.lock().unwrap();
-            s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
+            s.m3.rebuild.refresh_after = Instant::now() + Duration::from_secs(60);
             s.retry_after = Instant::now() - Duration::from_secs(1);
             for i in 0..5u32 {
                 let id = format!("agent-{i}");

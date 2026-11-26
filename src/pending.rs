@@ -34,7 +34,7 @@ fn applies(record: &J, identity: (u32, u64)) -> bool {
 fn remaining(until: Instant) -> Result<u32, u16> {
     let ms = until.saturating_duration_since(Instant::now()).as_millis();
     if ms == 0 {
-        Err(5)
+        Err(ERR_DEADLINE)
     } else {
         Ok(ms.min(u32::MAX as u128) as u32)
     }
@@ -51,14 +51,14 @@ struct PublicationSpec {
 }
 impl PublicationSpec {
     fn prepare(r: &Registry, s: &State, id: &str, identity: (u32, u64)) -> Result<Self, u16> {
-        let (base, old) = s.records.get(id).ok_or(1004u16)?;
+        let (base, old) = s.records.get(id).ok_or(ERR_INCOMPLETE)?;
         let mut record = old.clone();
         let mut values = record.get("registrations").a().to_vec();
         let basis = s
             .pending_basis
             .get(&(identity, id.to_owned()))
             .copied()
-            .ok_or(1004u16)?;
+            .ok_or(ERR_INCOMPLETE)?;
         for value in &mut values {
             if ident(value.get("process")) == identity && value.get("state").s() == "up" {
                 value.put("state", st("down"));
@@ -116,7 +116,7 @@ impl PublicationSpec {
             .saturating_add(charge)
             > 32 * 1024 * 1024
         {
-            return Err(7);
+            return Err(ERR_CAPACITY);
         }
         Ok(Self {
             identity,
@@ -139,7 +139,7 @@ impl PublicationSpec {
                 0,
                 &format!("{}:envelope", self.opid),
             )
-            .map_err(|_| 7u16)?;
+            .map_err(|_| ERR_CAPACITY)?;
         let head = kv
             .prepare_cas(
                 &r.namespace,
@@ -148,7 +148,7 @@ impl PublicationSpec {
                 self.base,
                 &format!("{}:head", self.opid),
             )
-            .map_err(|_| 7u16)?;
+            .map_err(|_| ERR_CAPACITY)?;
         let epoch = kv.epoch();
         Ok((
             Publication {
@@ -224,12 +224,12 @@ impl Publication {
             }
         }
         let code = match error {
-            Error::Invalid("publication deadline") => 5,
-            Error::Invalid("logical capacity") => 7,
-            Error::RetryWindowExpired => 13,
+            Error::Invalid("publication deadline") => ERR_DEADLINE,
+            Error::Invalid("logical capacity") => ERR_CAPACITY,
+            Error::RetryWindowExpired => ERR_RETRY_WINDOW_EXPIRED,
             e => kv_code(e),
         };
-        if matches!(code, 13 | 14) {
+        if matches!(code, ERR_RETRY_WINDOW_EXPIRED | ERR_OP_ID_MISMATCH) {
             self.blocked = Some(code);
         }
         Progress::Pending(code)
@@ -268,16 +268,16 @@ impl Publication {
             s.generation = s.generation.wrapping_add(1);
             return Ok(Progress::Complete);
         };
-        let record = json::parse_record(std::str::from_utf8(&value).map_err(|_| 1004u16)?)
-            .map_err(|_| 1004u16)?;
+        let record = json::parse_record(std::str::from_utf8(&value).map_err(|_| ERR_INCOMPLETE)?)
+            .map_err(|_| ERR_INCOMPLETE)?;
         m3::validate(&self.id, &record)?;
-        m3::representation(&self.id, &r.namespace, &record).map_err(|_| 1004u16)?;
+        m3::representation(&self.id, &r.namespace, &record).map_err(|_| ERR_INCOMPLETE)?;
         Self::cache_record(r, &self.id, version, &record);
         if value == self.bytes || !applies(&record, self.identity) {
             return Ok(Progress::Complete);
         }
         if kv.epoch() != self.epoch {
-            return Ok(Progress::Pending(1004));
+            return Ok(Progress::Pending(ERR_INCOMPLETE));
         }
         if !self.envelope_done {
             if let Some((_, stored)) = kv
@@ -285,8 +285,8 @@ impl Publication {
                 .map_err(kv_code)?
             {
                 if stored != self.bytes {
-                    self.blocked = Some(14);
-                    return Ok(Progress::Pending(14));
+                    self.blocked = Some(ERR_OP_ID_MISMATCH);
+                    return Ok(Progress::Pending(ERR_OP_ID_MISMATCH));
                 }
                 self.envelope_done = true;
                 self.envelope_unknown = false;
@@ -300,7 +300,7 @@ impl Publication {
         }
         if !self.envelope_done {
             if self.envelope_unknown {
-                return Ok(Progress::Pending(16));
+                return Ok(Progress::Pending(ERR_IO_FAILED_UNCERTAIN));
             }
             match Self::send(&mut kv, &mut self.envelope, r, self.bytes.len(), until) {
                 Ok(_) => self.envelope_done = true,
@@ -309,7 +309,7 @@ impl Publication {
             r.m3_seam(&format!("after_envelope:{}:{}", self.id, self.identity.0))?;
         }
         if self.head_unknown {
-            return Ok(Progress::Pending(16));
+            return Ok(Progress::Pending(ERR_IO_FAILED_UNCERTAIN));
         }
         r.m3_seam(&format!("before_head:{}:{}", self.id, self.identity.0))?;
         match Self::send(&mut kv, &mut self.head, r, self.bytes.len(), until) {
@@ -359,20 +359,20 @@ impl Registry {
         self.m3_seam(&format!("before_down:{id}:{}", identity.0))?;
         let until = Instant::now() + Duration::from_millis(500);
         enum ExistingOrSpec {
-            Existing(Publication),
+            Existing(Box<Publication>),
             New(PublicationSpec),
         }
         let existing_or_spec = {
             let mut s = self.state.lock().unwrap();
             if let Some(p) = s.pending_attempts.remove(&key) {
-                Ok(ExistingOrSpec::Existing(p))
+                Ok(ExistingOrSpec::Existing(Box::new(p)))
             } else {
                 PublicationSpec::prepare(self, &s, id, identity).map(ExistingOrSpec::New)
             }
         };
         let (mut publication, kv) = match existing_or_spec {
             Err(code) => return Err(code),
-            Ok(ExistingOrSpec::Existing(p)) => (p, None),
+            Ok(ExistingOrSpec::Existing(p)) => (*p, None),
             Ok(ExistingOrSpec::New(spec)) => {
                 let (p, kv) = spec.connect(self, until)?;
                 (p, Some(kv))

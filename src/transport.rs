@@ -33,7 +33,7 @@ fn serve<S: Read + Write>(
         let mut head = [0; 4];
         stream.read_exact(&mut head)?;
         let n = u32::from_le_bytes(head) as usize;
-        if n < 13 || n > MAX_FRAME {
+        if !(13..=MAX_FRAME).contains(&n) {
             stream.write_all(&reply(
                 0,
                 0,

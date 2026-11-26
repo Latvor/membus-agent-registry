@@ -589,7 +589,8 @@ fn actual_cli_and_hint_helper_use_committed_head_and_pinned_pages() {
     std::thread::spawn(move || {
         let _ = transport::pipes(&address, held, 5000);
     });
-    let mut client = membus_agent_registry::client::Client::connect(&service, 5000).unwrap();
+    let _ready = membus_agent_registry::client::Client::connect(&service, 5000).unwrap();
+    drop(_ready);
     let cli = |args: Vec<String>| {
         let o = Command::new(env!("CARGO_BIN_EXE_membus-agent-registry"))
             .args(args)
@@ -626,6 +627,7 @@ fn actual_cli_and_hint_helper_use_committed_head_and_pinned_pages() {
         one.get("cursor").s().into(),
     ]);
     assert_eq!(one.get("snapshot"), two.get("snapshot"));
+    let mut client = membus_agent_registry::client::Client::connect(&service, 5000).unwrap();
     let endpoint = format!(r"\\.\pipe\m3-helper-{}", std::process::id());
     let mut listener = sink(&endpoint);
     let sub = client.subscribe(&endpoint).unwrap();
