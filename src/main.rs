@@ -1,7 +1,6 @@
 use membus_agent_registry::{frame, native, Registry};
 use std::{env, io};
 mod cli;
-mod pipe_io;
 mod transport;
 
 fn main() -> io::Result<()> {

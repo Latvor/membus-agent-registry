@@ -38,6 +38,100 @@ extern "system" {
         -> i32;
     fn CancelIoEx(h: Handle, operation: *mut Overlapped) -> i32;
 }
+const ERROR_IO_INCOMPLETE: i32 = 996;
+const ERROR_IO_PENDING: i32 = 997;
+const ERROR_OPERATION_ABORTED: i32 = 995;
+const ERROR_PIPE_CONNECTED: i32 = 535;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+trait Completion {
+    fn wait(&mut self, timeout_ms: u32) -> (u32, Option<io::Error>);
+    fn cancel(&mut self);
+    fn result(&mut self, wait: bool) -> io::Result<usize>;
+}
+
+struct NativeCompletion<'a> {
+    handle: Handle,
+    event: Handle,
+    operation: &'a mut Overlapped,
+}
+
+impl Completion for NativeCompletion<'_> {
+    fn wait(&mut self, timeout_ms: u32) -> (u32, Option<io::Error>) {
+        let waited = unsafe { WaitForSingleObject(self.event, timeout_ms) };
+        let wait_err = if waited == WAIT_FAILED {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        (waited, wait_err)
+    }
+
+    fn cancel(&mut self) {
+        unsafe {
+            CancelIoEx(self.handle, self.operation);
+        }
+    }
+
+    fn result(&mut self, wait: bool) -> io::Result<usize> {
+        let mut done = 0u32;
+        if unsafe { GetOverlappedResult(self.handle, self.operation, &mut done, i32::from(wait)) }
+            != 0
+        {
+            Ok(done as usize)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// Keep event, OVERLAPPED and caller buffer alive until the kernel finishes.
+fn drain_incomplete(io: &mut impl Completion) -> io::Result<usize> {
+    loop {
+        match io.result(true) {
+            Err(err) if err.raw_os_error() == Some(ERROR_IO_INCOMPLETE) => continue,
+            outcome => return outcome,
+        }
+    }
+}
+
+fn cancel_and_drain(io: &mut impl Completion) -> io::Result<usize> {
+    io.cancel();
+    drain_incomplete(io)
+}
+
+fn finish_signaled(io: &mut impl Completion) -> io::Result<usize> {
+    match io.result(false) {
+        Err(err) if err.raw_os_error() == Some(ERROR_IO_INCOMPLETE) => drain_incomplete(io),
+        outcome => outcome,
+    }
+}
+
+fn complete_pending(io: &mut impl Completion, timeout_ms: u32) -> io::Result<usize> {
+    let (wait, wait_err) = io.wait(timeout_ms);
+    if wait == WAIT_OBJECT_0 {
+        return finish_signaled(io);
+    }
+    let drained = cancel_and_drain(io);
+    if let Some(err) = wait_err {
+        return Err(err);
+    }
+    if wait == WAIT_TIMEOUT {
+        return match drained {
+            Ok(done) => Ok(done),
+            Err(err) if err.raw_os_error() == Some(ERROR_OPERATION_ABORTED) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "pipe idle timeout"))
+            }
+            Err(err) => Err(err),
+        };
+    }
+    Err(io::Error::other(format!(
+        "unexpected pipe wait result: {wait}"
+    )))
+}
+
 struct Event(Handle);
 impl Drop for Event {
     fn drop(&mut self) {
@@ -70,7 +164,6 @@ impl Pipe {
             event: event.0,
         };
         let h = self.file.as_raw_handle();
-        let mut done = 0;
         let ok = unsafe {
             match kind {
                 0 => ReadFile(
@@ -90,54 +183,28 @@ impl Pipe {
                 _ => ConnectNamedPipe(h, &mut operation),
             }
         };
+        let mut completion = NativeCompletion {
+            handle: h,
+            event: event.0,
+            operation: &mut operation,
+        };
         if ok != 0 {
-            if kind != 2 && unsafe { GetOverlappedResult(h, &mut operation, &mut done, 0) } == 0 {
-                return Err(io::Error::last_os_error());
+            if kind == 2 {
+                return Ok(0);
             }
-            return Ok(done as usize);
+            return finish_signaled(&mut completion);
         }
         let error = io::Error::last_os_error();
-        if kind == 2 && error.raw_os_error() == Some(535) {
+        if kind == 2 && error.raw_os_error() == Some(ERROR_PIPE_CONNECTED) {
             return Ok(0);
         }
-        if error.raw_os_error() != Some(997) {
+        if error.raw_os_error() != Some(ERROR_IO_PENDING) {
             return Err(error);
         }
-        let wait = unsafe {
-            WaitForSingleObject(event.0, if kind == 2 { u32::MAX } else { self.idle_ms })
-        };
-        if wait != 0 {
-            let wait_err = if wait == 0xFFFF_FFFF {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            };
-            // Keep event, OVERLAPPED and buffer alive until the kernel is done.
-            let completed = unsafe {
-                CancelIoEx(h, &mut operation);
-                GetOverlappedResult(h, &mut operation, &mut done, 1)
-            };
-            if let Some(err) = wait_err {
-                return Err(err);
-            }
-            if wait == 258 {
-                if completed != 0 {
-                    return Ok(done as usize);
-                }
-                let drain_err = io::Error::last_os_error();
-                if drain_err.raw_os_error() == Some(995) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe idle timeout"));
-                }
-                return Err(drain_err);
-            }
-            return Err(io::Error::other(format!(
-                "unexpected pipe wait result: {wait}"
-            )));
-        }
-        if unsafe { GetOverlappedResult(h, &mut operation, &mut done, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(done as usize)
+        complete_pending(
+            &mut completion,
+            if kind == 2 { u32::MAX } else { self.idle_ms },
+        )
     }
     pub fn connect(&mut self) -> io::Result<()> {
         self.operation(std::ptr::null_mut(), 0, 2).map(|_| ())
@@ -160,5 +227,130 @@ impl Write for Pipe {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancel_drain_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedCompletion {
+        wait_result: (u32, Option<i32>),
+        results: VecDeque<io::Result<usize>>,
+        canceled: usize,
+        wait_calls: Vec<bool>,
+    }
+
+    impl ScriptedCompletion {
+        fn new(wait_code: u32, wait_os_err: Option<i32>, results: Vec<io::Result<usize>>) -> Self {
+            Self {
+                wait_result: (wait_code, wait_os_err),
+                results: results.into(),
+                canceled: 0,
+                wait_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl Completion for ScriptedCompletion {
+        fn wait(&mut self, _timeout_ms: u32) -> (u32, Option<io::Error>) {
+            (
+                self.wait_result.0,
+                self.wait_result.1.map(io::Error::from_raw_os_error),
+            )
+        }
+
+        fn cancel(&mut self) {
+            self.canceled += 1;
+        }
+
+        fn result(&mut self, wait: bool) -> io::Result<usize> {
+            self.wait_calls.push(wait);
+            self.results
+                .pop_front()
+                .expect("unexpected extra GetOverlappedResult call")
+        }
+    }
+
+    #[test]
+    fn timeout_drains_error_io_incomplete_until_aborted() {
+        let mut io = ScriptedCompletion::new(
+            WAIT_TIMEOUT,
+            None,
+            vec![
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED)),
+            ],
+        );
+        let err = complete_pending(&mut io, 50).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(io.canceled, 1);
+        assert_eq!(io.wait_calls, vec![true, true, true]);
+    }
+
+    #[test]
+    fn timeout_drains_error_io_incomplete_and_returns_raced_completion() {
+        let mut io = ScriptedCompletion::new(
+            WAIT_TIMEOUT,
+            None,
+            vec![
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Ok(64),
+            ],
+        );
+        assert_eq!(complete_pending(&mut io, 50).unwrap(), 64);
+        assert_eq!(io.canceled, 1);
+        assert_eq!(io.wait_calls, vec![true, true]);
+    }
+
+    #[test]
+    fn failed_wait_drains_incomplete_and_keeps_original_wait_error() {
+        let mut io = ScriptedCompletion::new(
+            WAIT_FAILED,
+            Some(6),
+            vec![
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED)),
+            ],
+        );
+        let err = complete_pending(&mut io, 50).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(6));
+        assert_eq!(io.canceled, 1);
+        assert_eq!(io.wait_calls, vec![true, true]);
+    }
+
+    #[test]
+    fn unexpected_wait_drains_incomplete_and_reports_non_timeout_error() {
+        let mut io = ScriptedCompletion::new(
+            128,
+            None,
+            vec![
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Ok(0),
+            ],
+        );
+        let err = complete_pending(&mut io, 50).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("unexpected pipe wait result: 128"));
+        assert_eq!(io.canceled, 1);
+        assert_eq!(io.wait_calls, vec![true, true]);
+    }
+
+    #[test]
+    fn signaled_wait_drains_incomplete_non_waiting_lookup() {
+        let mut io = ScriptedCompletion::new(
+            WAIT_OBJECT_0,
+            None,
+            vec![
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Err(io::Error::from_raw_os_error(ERROR_IO_INCOMPLETE)),
+                Ok(19),
+            ],
+        );
+        assert_eq!(complete_pending(&mut io, 50).unwrap(), 19);
+        assert_eq!(io.canceled, 0);
+        assert_eq!(io.wait_calls, vec![false, true, true]);
     }
 }

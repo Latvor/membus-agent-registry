@@ -7,7 +7,7 @@ edition = "2021"
 m3-test-hooks = []
 
 [dependencies]
-membus = { git = "https://github.com/nestharus/membus.git", rev = "e850652cc8d7f550cee290cb987036f0024d3786" }
+membus = { git = "https://github.com/nestharus/membus", rev = "767e078aebf2f584e464c6e87bf296267125e3cc" }
 
 [profile.release]
 panic = "unwind"

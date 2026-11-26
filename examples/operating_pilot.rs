@@ -1,12 +1,11 @@
 //! Explicit read-only Store receiving and bounded diagnostic process enrollment.
 #![cfg(windows)]
-#[path = "../src/pipe_io.rs"]
-mod pipe_io;
 use membus::client::{Change, Client as StoreClient, Deadline, Options};
 use membus_agent_registry::{
     client::Client,
     json::{arr, num, obj, parse, st, J},
     native::Process,
+    pipe_io,
 };
 use std::{
     fs,

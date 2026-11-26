@@ -1,10 +1,7 @@
 //! Registry-owned derived views over committed heads, never a second store.
 use super::*;
-use membus::{
-    client::{Client, Deadline, Options},
-    pipe_io::Pipe,
-};
-use std::{collections::BTreeMap, path::Path};
+use membus::client::Deadline;
+use std::collections::BTreeMap;
 
 const RECORDS: usize = 2000;
 const BYTES: usize = 16 * 1024 * 1024;
@@ -171,11 +168,8 @@ fn d(until: Instant) -> Result<Deadline, u16> {
         local: until,
     })
 }
-fn connect(path: &str, until: Instant, subscriptions: bool) -> Result<Client<Pipe>, u16> {
-    let mut options = Options::new("registry-m3", membus::MAX_FRAME);
-    options.scans = true;
-    options.subscriptions = subscriptions;
-    Client::connect_pipe(Path::new(path), options, until).map_err(kv_code)
+fn connect(path: &str, until: Instant, subscriptions: bool) -> Result<backend::Kv, u16> {
+    backend::Kv::connect_m3(path, until, subscriptions).map_err(kv_code)
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|v| format!("{v:02x}")).collect()
@@ -228,8 +222,14 @@ pub(super) fn validate(id: &str, record: &J) -> Result<(), u16> {
     }
     Ok(())
 }
-fn heads(pipe: &str, ns: &str, until: Instant) -> Result<(u64, HashMap<String, (u64, J)>), u16> {
-    let mut c = connect(pipe, until, false)?;
+pub(super) fn fetch_heads(
+    pipe: &str,
+    ns: &str,
+    until: Instant,
+) -> Result<(u64, HashMap<String, (u64, J)>), u16> {
+    let mut kv = connect(pipe, until, false)?;
+    let epoch = kv.epoch();
+    let c = kv.client_mut();
     let token = c
         .snapshot_open(ns, "registry-rebuild-open", d(until)?)
         .map_err(kv_code)?;
@@ -286,7 +286,37 @@ fn heads(pipe: &str, ns: &str, until: Instant) -> Result<(u64, HashMap<String, (
     match (result, release) {
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok((c.negotiated().epoch, v)),
+        (Ok(v), Ok(())) => Ok((epoch, v)),
+    }
+}
+pub(super) fn fetch_head_entry(
+    pipe: &str,
+    ns: &str,
+    id: &str,
+    until: Instant,
+) -> Result<(u64, Option<(u64, J, usize)>), u16> {
+    let mut kv = backend::Kv::connect_read(pipe, until).map_err(kv_code)?;
+    let epoch = kv.epoch();
+    let value = kv
+        .client_mut()
+        .get(
+            ns,
+            &format!("head/{}", key(id)),
+            "registry-current-head",
+            d(until)?,
+        )
+        .map_err(kv_code)?;
+    if let Some(v) = value {
+        if v.bytes.len() > MAX_FRAME - 128 {
+            return Err(1004);
+        }
+        let r = json::parse_record(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?)
+            .map_err(|_| 1004u16)?;
+        validate(id, &r)?;
+        representation(id, ns, &r).map_err(|_| 1004u16)?;
+        Ok((epoch, Some((v.version, r, v.bytes.len()))))
+    } else {
+        Ok((epoch, None))
     }
 }
 fn project(mut record: J) -> J {
@@ -304,8 +334,12 @@ fn project(mut record: J) -> J {
     record
 }
 impl Registry {
-    pub(super) fn rebuild(&self, s: &mut State, until: Instant) -> Result<(), u16> {
-        let (epoch, records) = heads(&self.kv_pipe, &self.namespace, until)?;
+    pub(super) fn apply_rebuild(
+        &self,
+        s: &mut State,
+        epoch: u64,
+        records: HashMap<String, (u64, J)>,
+    ) -> Result<(), u16> {
         check_observations(
             s.pending_down
                 .iter()
@@ -321,6 +355,7 @@ impl Registry {
         )?;
         // No partial scan replaces a previously useful cache or its watchers.
         s.records = records;
+        s.generation = s.generation.wrapping_add(1);
         prune(s, true);
         let mut live = Vec::new();
         let mut dead: HashMap<(u32, u64), Vec<String>> = HashMap::new();
@@ -373,29 +408,17 @@ impl Registry {
         s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
         Ok(())
     }
-    pub(super) fn fresh_head(&self, s: &mut State, id: &str, until: Instant) -> Result<u64, u16> {
-        let mut c = Client::connect_pipe(
-            Path::new(&self.kv_pipe),
-            Options::new("registry-m3-read", membus::MAX_FRAME),
-            until,
-        )
-        .map_err(kv_code)?;
-        let value = c
-            .get(
-                &self.namespace,
-                &format!("head/{}", key(id)),
-                "registry-current-head",
-                d(until)?,
-            )
-            .map_err(kv_code)?;
-        if let Some(v) = value {
-            if v.bytes.len() > MAX_FRAME - 128 {
-                return Err(1004);
-            }
-            let r = json::parse_record(std::str::from_utf8(&v.bytes).map_err(|_| 1004u16)?)
-                .map_err(|_| 1004u16)?;
-            validate(id, &r)?;
-            representation(id, &self.namespace, &r).map_err(|_| 1004u16)?;
+    pub(super) fn rebuild(&self, s: &mut State, until: Instant) -> Result<(), u16> {
+        let (epoch, records) = fetch_heads(&self.kv_pipe, &self.namespace, until)?;
+        self.apply_rebuild(s, epoch, records)
+    }
+    pub(super) fn apply_head_entry(
+        &self,
+        s: &mut State,
+        id: &str,
+        entry: Option<(u64, J, usize)>,
+    ) -> Result<(), u16> {
+        if let Some((version, r, byte_len)) = entry {
             let retained: usize = s
                 .records
                 .iter()
@@ -403,39 +426,49 @@ impl Registry {
                 .map(|(_, (_, r))| r.encode().len())
                 .sum();
             if (!s.records.contains_key(id) && s.records.len() >= RECORDS)
-                || retained + v.bytes.len() > 32 * 1024 * 1024
+                || retained + byte_len > 32 * 1024 * 1024
             {
                 return Err(7);
             }
-            s.records.insert(id.into(), (v.version, r));
+            s.records.insert(id.into(), (version, r));
         } else {
             s.records.remove(id);
             retire_watch_id(s, id);
         }
+        s.generation = s.generation.wrapping_add(1);
         prune(s, false);
-        Ok(c.negotiated().epoch)
+        Ok(())
     }
-    pub(super) fn cleanup_subscriptions(&self, s: &mut State) {
-        if Instant::now() < s.m3.cleanup_after {
-            return;
-        }
-        s.m3.cleanup_after = Instant::now() + Duration::from_secs(5);
-        let owed: Vec<_> =
+    pub(super) fn fresh_head(&self, s: &mut State, id: &str, until: Instant) -> Result<u64, u16> {
+        let (epoch, entry) = fetch_head_entry(&self.kv_pipe, &self.namespace, id, until)?;
+        self.apply_head_entry(s, id, entry)?;
+        Ok(epoch)
+    }
+    pub(super) fn cleanup_subscriptions_unlocked(&self) {
+        let owed = {
+            let mut s = self.state.lock().unwrap();
+            if Instant::now() < s.m3.cleanup_after {
+                return;
+            }
+            s.m3.cleanup_after = Instant::now() + Duration::from_secs(5);
             s.m3.subscriptions
                 .iter()
                 .filter(|(_, owner)| **owner == SubscriptionOwner::Cleanup)
                 .map(|(t, _)| *t)
-                .collect();
+                .collect::<Vec<_>>()
+        };
         if owed.is_empty() {
             return;
         }
         let until = Instant::now() + Duration::from_millis(250);
-        let Ok(mut c) = connect(&self.kv_pipe, until, true) else {
+        let Ok(mut kv) = connect(&self.kv_pipe, until, true) else {
             return;
         };
+        let epoch = kv.epoch();
+        let mut removable = Vec::new();
         for token in owed {
-            if u64::from_le_bytes(token[..8].try_into().unwrap()) != c.negotiated().epoch {
-                s.m3.subscriptions.remove(&token);
+            if u64::from_le_bytes(token[..8].try_into().unwrap()) != epoch {
+                removable.push(token);
                 continue;
             }
             let Ok(deadline) = d(until) else {
@@ -444,14 +477,21 @@ impl Registry {
             if self.m3_seam("before_cancel").is_err() {
                 continue;
             }
-            match c.unsubscribe(&self.namespace, &token, "registry-cleanup", deadline) {
-                Ok(()) => {
-                    s.m3.subscriptions.remove(&token);
-                }
-                Err(membus::client::Error::Refused(r)) if r.code == 24 => {
-                    s.m3.subscriptions.remove(&token);
-                }
+            match kv
+                .client_mut()
+                .unsubscribe(&self.namespace, &token, "registry-cleanup", deadline)
+            {
+                Ok(()) => removable.push(token),
+                Err(membus::client::Error::Refused(r)) if r.code == 24 => removable.push(token),
                 _ => {}
+            }
+        }
+        if !removable.is_empty() {
+            let mut s = self.state.lock().unwrap();
+            for token in removable {
+                if s.m3.subscriptions.get(&token) == Some(&SubscriptionOwner::Cleanup) {
+                    s.m3.subscriptions.remove(&token);
+                }
             }
         }
     }
@@ -472,10 +512,11 @@ impl Registry {
         until: Instant,
     ) -> Result<J, u16> {
         if opcode == 10 || opcode == 11 {
-            let mut c = connect(&self.kv_pipe, until, true)?;
-            s.m3.subscriptions.retain(|token, _| {
-                u64::from_le_bytes(token[..8].try_into().unwrap()) == c.negotiated().epoch
-            });
+            let mut kv = connect(&self.kv_pipe, until, true)?;
+            let epoch = kv.epoch();
+            let c = kv.client_mut();
+            s.m3.subscriptions
+                .retain(|token, _| u64::from_le_bytes(token[..8].try_into().unwrap()) == epoch);
             if opcode == 10 && s.m3.subscriptions.len() >= 64 {
                 return Err(7);
             }
@@ -507,7 +548,7 @@ impl Registry {
                 .m3_seam("after_subscribe")
                 .and_then(|_| self.m3_dispatch(s, 8, &obj(vec![("op", st("list"))]), until))
                 .and_then(|snapshot| {
-                    if snapshot.get("store_epoch").n() != Some(c.negotiated().epoch) {
+                    if snapshot.get("store_epoch").n() != Some(epoch) {
                         Err(1004)
                     } else {
                         Ok(snapshot)
@@ -519,7 +560,7 @@ impl Registry {
                         .insert(sub.token, SubscriptionOwner::HandedOff);
                     Ok(obj(vec![
                         ("subscription", st(hex(&sub.token))),
-                        ("store_epoch", num(c.negotiated().epoch)),
+                        ("store_epoch", num(epoch)),
                         ("epoch", num(self.epoch)),
                         ("snapshot_required", J::Bool(true)),
                         ("snapshot", snapshot),

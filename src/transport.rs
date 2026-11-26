@@ -43,7 +43,7 @@ fn serve<S: Read + Write>(
             return Ok(());
         }
         if ingress
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(n).filter(|v| *v <= 16 * 1024 * 1024)
             })
             .is_err()
@@ -95,21 +95,10 @@ pub fn pipes(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()
             timeout: u32,
             security: *mut c_void,
         ) -> Handle;
-        fn GetCurrentProcess() -> Handle;
-        fn CloseHandle(h: Handle) -> i32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
     }
     #[link(name = "advapi32")]
     extern "system" {
-        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-        fn GetTokenInformation(
-            token: Handle,
-            class: u32,
-            buffer: *mut c_void,
-            len: u32,
-            needed: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             text: *const u16,
             version: u32,
@@ -131,44 +120,7 @@ pub fn pipes(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()
             }
         }
     }
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut needed = 0;
-    unsafe {
-        GetTokenInformation(token, 1, std::ptr::null_mut(), 0, &mut needed);
-    }
-    if needed == 0 || needed > 65536 {
-        unsafe {
-            CloseHandle(token);
-        }
-        return Err(io::Error::other("invalid token length"));
-    }
-    let mut user = vec![0u8; needed as usize];
-    let ok =
-        unsafe { GetTokenInformation(token, 1, user.as_mut_ptr().cast(), needed, &mut needed) };
-    let error = io::Error::last_os_error();
-    unsafe {
-        CloseHandle(token);
-    }
-    if ok == 0 {
-        return Err(error);
-    }
-    let sid = unsafe { std::ptr::read_unaligned(user.as_ptr().cast::<*mut c_void>()) };
-    let mut sid_text = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut sid_text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut sid_len = 0;
-    while unsafe { *sid_text.add(sid_len) } != 0 {
-        sid_len += 1;
-    }
-    let sid_string =
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_text, sid_len) });
-    unsafe {
-        LocalFree(sid_text.cast());
-    }
+    let sid_string = membus_agent_registry::native::sid()?;
     let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid_string})(A;;GA;;;SY)")
         .encode_utf16()
         .chain(Some(0))
@@ -219,7 +171,8 @@ pub fn pipes(address: &str, store: Arc<Registry>, idle_ms: u32) -> io::Result<()
             return Err(io::Error::last_os_error());
         }
         first = false;
-        let mut f = crate::pipe_io::Pipe::new(unsafe { File::from_raw_handle(h) }, idle_ms);
+        let mut f =
+            membus_agent_registry::pipe_io::Pipe::new(unsafe { File::from_raw_handle(h) }, idle_ms);
         if let Err(error) = f.connect() {
             if matches!(error.raw_os_error(), Some(109 | 232 | 233)) {
                 continue;

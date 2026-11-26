@@ -11,13 +11,10 @@ use std::{
 pub struct Kv {
     client: Client<Pipe>,
 }
-// A conservative older record bound is MAX_FRAME - 128; M3 representation
-// admission is stricter. Conditional KV publication
-// additionally carries a 46-byte fixed body and three identifiers of at most
-// membus::MAX_ID bytes: 262016 + 46 + 3*1024 = 265134, below this finite offer.
-// This encoding-sufficiency bound is not evidence of an admitted old-frame
-// overflow. It does not change registry/1 ingress or record admission.
-const KV_FRAME: usize = 512 * 1024;
+// Unified KV1 transport frame offer across point reads, conditional mutations,
+// and 1 MiB M3 prefix scan pages. Registry/1 ingress and record admission
+// bounds remain enforced independently by MAX_FRAME and m3::representation.
+const KV_FRAME: usize = membus::MAX_FRAME;
 fn deadline(timeout: u32) -> Deadline {
     Deadline {
         unix_ms: membus::now_ms().saturating_add(timeout as u64),
@@ -27,6 +24,9 @@ fn deadline(timeout: u32) -> Deadline {
 impl Kv {
     pub fn epoch(&self) -> u64 {
         self.client.negotiated().epoch
+    }
+    pub fn client_mut(&mut self) -> &mut Client<Pipe> {
+        &mut self.client
     }
     pub fn prepare_cas(
         &self,
@@ -53,12 +53,25 @@ impl Kv {
             .map(|v| v.version)
     }
     pub fn connect(path: &str, timeout: u32) -> Result<Self, Error> {
-        Client::connect_pipe(
-            Path::new(path),
-            Options::new("registry-stdlib", KV_FRAME),
-            deadline(timeout).local,
-        )
-        .map(|client| Self { client })
+        Self::connect_until(path, "registry-stdlib", deadline(timeout).local, false, false)
+    }
+    pub fn connect_read(path: &str, until: Instant) -> Result<Self, Error> {
+        Self::connect_until(path, "registry-m3-read", until, false, false)
+    }
+    pub fn connect_m3(path: &str, until: Instant, subscriptions: bool) -> Result<Self, Error> {
+        Self::connect_until(path, "registry-m3", until, true, subscriptions)
+    }
+    fn connect_until(
+        path: &str,
+        client_name: &str,
+        until: Instant,
+        scans: bool,
+        subscriptions: bool,
+    ) -> Result<Self, Error> {
+        let mut options = Options::new(client_name, KV_FRAME);
+        options.scans = scans;
+        options.subscriptions = subscriptions;
+        Client::connect_pipe(Path::new(path), options, until).map(|client| Self { client })
     }
     pub fn is_usable(&self) -> bool {
         self.client.is_usable()

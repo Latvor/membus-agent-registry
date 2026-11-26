@@ -39,33 +39,18 @@ fn remaining(until: Instant) -> Result<u32, u16> {
         Ok(ms.min(u32::MAX as u128) as u32)
     }
 }
-impl Publication {
-    #[cfg(feature = "m3-test-hooks")]
-    pub fn evidence(&self) -> J {
-        // Test projection only: never a full invocation or request map.
-        obj(vec![
-            ("pid", num(self.identity.0)),
-            ("id", st(&self.id)),
-            ("base", num(self.base)),
-            ("epoch", num(self.epoch)),
-            ("envelope_key", st(&self.envelope_key)),
-            ("envelope_id", st(&self.envelope.request().operation_id)),
-            ("head_id", st(&self.head.request().operation_id)),
-            ("value_bytes", num(self.bytes.len())),
-            ("envelope_done", J::Bool(self.envelope_done)),
-            ("envelope_unknown", J::Bool(self.envelope_unknown)),
-            ("head_unknown", J::Bool(self.head_unknown)),
-            ("blocked", num(self.blocked.unwrap_or(0))),
-            ("charge", num(self.charge)),
-        ])
-    }
-    pub fn new(
-        r: &Registry,
-        s: &State,
-        id: &str,
-        identity: (u32, u64),
-        until: Instant,
-    ) -> Result<(Self, backend::Kv), u16> {
+struct PublicationSpec {
+    identity: (u32, u64),
+    id: String,
+    record: J,
+    bytes: Vec<u8>,
+    base: u64,
+    opid: String,
+    envelope_key: String,
+    charge: usize,
+}
+impl PublicationSpec {
+    fn prepare(r: &Registry, s: &State, id: &str, identity: (u32, u64)) -> Result<Self, u16> {
         let (base, old) = s.records.get(id).ok_or(1004u16)?;
         let mut record = old.clone();
         let mut values = record.get("registrations").a().to_vec();
@@ -120,59 +105,104 @@ impl Publication {
             number(&record, "revision"),
             &sha256_hex(&bytes)[..16]
         );
+        let charge = bytes
+            .len()
+            .saturating_mul(4)
+            .saturating_add(envelope_key.len() + opid.len() + id.len() + 4096);
+        if s.pending_attempts
+            .values()
+            .map(|p| p.charge)
+            .sum::<usize>()
+            .saturating_add(charge)
+            > 32 * 1024 * 1024
+        {
+            return Err(7);
+        }
+        Ok(Self {
+            identity,
+            id: id.into(),
+            record,
+            bytes,
+            base: *base,
+            opid,
+            envelope_key,
+            charge,
+        })
+    }
+    fn connect(self, r: &Registry, until: Instant) -> Result<(Publication, backend::Kv), u16> {
         let kv = backend::Kv::connect(&r.kv_pipe, remaining(until)?).map_err(kv_code)?;
         let envelope = kv
             .prepare_cas(
                 &r.namespace,
-                &envelope_key,
-                &bytes,
+                &self.envelope_key,
+                &self.bytes,
                 0,
-                &format!("{opid}:envelope"),
+                &format!("{}:envelope", self.opid),
             )
             .map_err(|_| 7u16)?;
         let head = kv
             .prepare_cas(
                 &r.namespace,
-                &format!("head/{}", key(id)),
-                &bytes,
-                *base,
-                &format!("{opid}:head"),
+                &format!("head/{}", key(&self.id)),
+                &self.bytes,
+                self.base,
+                &format!("{}:head", self.opid),
             )
             .map_err(|_| 7u16)?;
-        let charge = bytes
-            .len()
-            .saturating_mul(4)
-            .saturating_add(envelope_key.len() + opid.len() + id.len() + 4096);
         let epoch = kv.epoch();
         Ok((
-            Self {
-                identity,
-                id: id.into(),
-                record,
-                bytes,
-                base: *base,
+            Publication {
+                identity: self.identity,
+                id: self.id,
+                record: self.record,
+                bytes: self.bytes,
+                base: self.base,
                 epoch,
-                envelope_key,
+                envelope_key: self.envelope_key,
                 envelope,
                 head,
                 envelope_done: false,
                 envelope_unknown: false,
                 head_unknown: false,
                 blocked: None,
-                charge,
+                charge: self.charge,
             },
             kv,
         ))
     }
+}
+impl Publication {
+    #[cfg(feature = "m3-test-hooks")]
+    pub fn evidence(&self) -> J {
+        // Test projection only: never a full invocation or request map.
+        obj(vec![
+            ("pid", num(self.identity.0)),
+            ("id", st(&self.id)),
+            ("base", num(self.base)),
+            ("epoch", num(self.epoch)),
+            ("envelope_key", st(&self.envelope_key)),
+            ("envelope_id", st(&self.envelope.request().operation_id)),
+            ("head_id", st(&self.head.request().operation_id)),
+            ("value_bytes", num(self.bytes.len())),
+            ("envelope_done", J::Bool(self.envelope_done)),
+            ("envelope_unknown", J::Bool(self.envelope_unknown)),
+            ("head_unknown", J::Bool(self.head_unknown)),
+            ("blocked", num(self.blocked.unwrap_or(0))),
+            ("charge", num(self.charge)),
+        ])
+    }
     fn send(
         kv: &mut backend::Kv,
         attempt: &mut Attempt,
-        s: &mut State,
+        r: &Registry,
         bytes: usize,
         until: Instant,
     ) -> Result<u64, Error> {
-        if s.logical_bytes.saturating_add(bytes as u64) > 128 * 1024 * 1024 {
-            return Err(Error::Invalid("logical capacity"));
+        {
+            let s = r.state.lock().unwrap();
+            if s.logical_bytes.saturating_add(bytes as u64) > 128 * 1024 * 1024 {
+                return Err(Error::Invalid("logical capacity"));
+            }
         }
         let timeout = remaining(until).map_err(|_| Error::Invalid("publication deadline"))?;
         let result = kv.mutate(attempt, timeout);
@@ -180,6 +210,7 @@ impl Publication {
             &result,
             Err(Error::Invalid(_) | Error::EpochChanged { .. } | Error::RetryWindowExpired)
         ) {
+            let mut s = r.state.lock().unwrap();
             s.logical_bytes = s.logical_bytes.saturating_add(bytes as u64);
         }
         result
@@ -203,10 +234,19 @@ impl Publication {
         }
         Progress::Pending(code)
     }
+    fn cache_record(r: &Registry, id: &str, version: u64, record: &J) {
+        let mut s = r.state.lock().unwrap();
+        let should_update = s.records.get(id).is_none_or(|(existing_ver, existing)| {
+            *existing_ver == version || number(existing, "revision") <= number(record, "revision")
+        });
+        if should_update {
+            s.records.insert(id.to_string(), (version, record.clone()));
+            s.generation = s.generation.wrapping_add(1);
+        }
+    }
     pub fn drive(
         &mut self,
         r: &Registry,
-        s: &mut State,
         kv: Option<backend::Kv>,
         until: Instant,
     ) -> Result<Progress, u16> {
@@ -222,15 +262,17 @@ impl Publication {
             )
             .map_err(kv_code)?;
         let Some((version, value)) = current else {
+            let mut s = r.state.lock().unwrap();
             s.records.remove(&self.id);
-            retire_watch_id(s, &self.id);
+            retire_watch_id(&mut s, &self.id);
+            s.generation = s.generation.wrapping_add(1);
             return Ok(Progress::Complete);
         };
         let record = json::parse_record(std::str::from_utf8(&value).map_err(|_| 1004u16)?)
             .map_err(|_| 1004u16)?;
         m3::validate(&self.id, &record)?;
         m3::representation(&self.id, &r.namespace, &record).map_err(|_| 1004u16)?;
-        s.records.insert(self.id.clone(), (version, record.clone()));
+        Self::cache_record(r, &self.id, version, &record);
         if value == self.bytes || !applies(&record, self.identity) {
             return Ok(Progress::Complete);
         }
@@ -260,7 +302,7 @@ impl Publication {
             if self.envelope_unknown {
                 return Ok(Progress::Pending(16));
             }
-            match Self::send(&mut kv, &mut self.envelope, s, self.bytes.len(), until) {
+            match Self::send(&mut kv, &mut self.envelope, r, self.bytes.len(), until) {
                 Ok(_) => self.envelope_done = true,
                 Err(e) => return Ok(self.failure(e, true)),
             }
@@ -270,10 +312,9 @@ impl Publication {
             return Ok(Progress::Pending(16));
         }
         r.m3_seam(&format!("before_head:{}:{}", self.id, self.identity.0))?;
-        match Self::send(&mut kv, &mut self.head, s, self.bytes.len(), until) {
+        match Self::send(&mut kv, &mut self.head, r, self.bytes.len(), until) {
             Ok(version) => {
-                s.records
-                    .insert(self.id.clone(), (version, self.record.clone()));
+                Self::cache_record(r, &self.id, version, &self.record);
                 let _ = r.m3_seam(&format!("after_head:{}:{}", self.id, self.identity.0));
                 Ok(Progress::Complete)
             }
@@ -282,43 +323,64 @@ impl Publication {
     }
 }
 impl Registry {
-    pub(super) fn discharge(
+    pub(super) fn discharge_unlocked(
         &self,
-        s: &mut State,
         identity: (u32, u64),
         id: &str,
     ) -> Result<Progress, u16> {
-        if !s.records.contains_key(id) {
-            self.fresh_head(s, id, Instant::now() + Duration::from_millis(250))?;
+        let missing = {
+            let s = self.state.lock().unwrap();
+            !s.records.contains_key(id)
+        };
+        if missing {
+            let (_, entry) = m3::fetch_head_entry(
+                &self.kv_pipe,
+                &self.namespace,
+                id,
+                Instant::now() + Duration::from_millis(250),
+            )?;
+            let mut s = self.state.lock().unwrap();
+            if !s.records.contains_key(id) {
+                self.apply_head_entry(&mut s, id, entry)?;
+            }
         }
         let key = (identity, id.to_owned());
-        if s.records
-            .get(id)
-            .is_none_or(|(_, record)| !applies(record, identity))
         {
-            s.pending_attempts.remove(&key);
-            return Ok(Progress::Complete);
+            let mut s = self.state.lock().unwrap();
+            if s.records
+                .get(id)
+                .is_none_or(|(_, record)| !applies(record, identity))
+            {
+                s.pending_attempts.remove(&key);
+                return Ok(Progress::Complete);
+            }
         }
         self.m3_seam(&format!("before_down:{id}"))?;
         self.m3_seam(&format!("before_down:{id}:{}", identity.0))?;
         let until = Instant::now() + Duration::from_millis(500);
-        let (mut publication, kv) = if let Some(p) = s.pending_attempts.remove(&key) {
-            (p, None)
-        } else {
-            let (p, kv) = Publication::new(self, s, id, identity, until)?;
-            if s.pending_attempts
-                .values()
-                .map(|p| p.charge)
-                .sum::<usize>()
-                .saturating_add(p.charge)
-                > 32 * 1024 * 1024
-            {
-                return Err(7);
+        enum ExistingOrSpec {
+            Existing(Publication),
+            New(PublicationSpec),
+        }
+        let existing_or_spec = {
+            let mut s = self.state.lock().unwrap();
+            if let Some(p) = s.pending_attempts.remove(&key) {
+                Ok(ExistingOrSpec::Existing(p))
+            } else {
+                PublicationSpec::prepare(self, &s, id, identity).map(ExistingOrSpec::New)
             }
-            (p, Some(kv))
         };
-        let outcome = publication.drive(self, s, kv, until);
+        let (mut publication, kv) = match existing_or_spec {
+            Err(code) => return Err(code),
+            Ok(ExistingOrSpec::Existing(p)) => (p, None),
+            Ok(ExistingOrSpec::New(spec)) => {
+                let (p, kv) = spec.connect(self, until)?;
+                (p, Some(kv))
+            }
+        };
+        let outcome = publication.drive(self, kv, until);
         if !matches!(&outcome, Ok(Progress::Complete | Progress::Rebase)) {
+            let mut s = self.state.lock().unwrap();
             s.pending_attempts.insert(key, publication);
         }
         outcome

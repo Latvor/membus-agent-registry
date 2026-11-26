@@ -1,12 +1,11 @@
 //! Bounded owned release/caller encounter. See docs/OPERATING-RECEIVING.md.
 #![cfg(windows)]
-#[path = "../src/pipe_io.rs"]
-mod pipe_io;
 use membus::client::{Change, Client as StoreClient, Deadline, Options};
 use membus_agent_registry::{
     client::Client,
     json::{num, obj, st, J},
     native::Process,
+    pipe_io,
 };
 use std::{
     fs,

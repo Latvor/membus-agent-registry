@@ -4,7 +4,7 @@ pub mod json;
 mod m3;
 pub mod native;
 mod pending;
-mod pipe_io;
+pub mod pipe_io;
 use json::{arr, num, obj, parse, st, J};
 use native::Process;
 use std::{
@@ -129,6 +129,15 @@ fn membership_state(contributions: &[J]) -> &'static str {
         "pending"
     } else {
         "down"
+    }
+}
+fn default_registration_id<'a>(op: &str, provided: &'a str) -> &'a str {
+    if !provided.is_empty() {
+        provided
+    } else if op == "register_launcher" {
+        "launcher"
+    } else {
+        "caller"
     }
 }
 fn error(code: u16, text: &str) -> (u16, J) {
@@ -271,6 +280,7 @@ struct Watch {
 struct State {
     m3: m3::Views,
     records: HashMap<String, (u64, J)>,
+    generation: u64,
     watch: HashMap<(u32, u64), Watch>,
     pending_down: HashMap<(u32, u64), Vec<String>>,
     pending_basis: HashMap<((u32, u64), String), &'static str>,
@@ -286,6 +296,7 @@ pub struct Registry {
     m3_hook: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), u16> + Send + Sync>>>,
     kv_pipe: String,
     namespace: String,
+    poll_lock: Mutex<()>,
     state: Mutex<State>,
     pub epoch: u64,
 }
@@ -391,6 +402,7 @@ impl Registry {
     pub fn m3_test_evict(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
         s.records.remove(id);
+        s.generation = s.generation.wrapping_add(1);
         s.m3.refresh_after = Instant::now() + Duration::from_secs(60);
     }
     #[cfg(feature = "m3-test-hooks")]
@@ -438,10 +450,12 @@ impl Registry {
             m3_hook: Mutex::new(None),
             kv_pipe,
             namespace,
+            poll_lock: Mutex::new(()),
             epoch: (ms << 16) ^ std::process::id() as u64,
             state: Mutex::new(State {
                 m3: m3::Views::default(),
                 records: HashMap::new(),
+                generation: 0,
                 watch: HashMap::new(),
                 pending_down: HashMap::new(),
                 pending_basis: HashMap::new(),
@@ -459,7 +473,7 @@ impl Registry {
             let Some(watch) = watch.upgrade() else {
                 break;
             };
-            watch.poll();
+            watch.poll_background();
         });
         r
     }
@@ -489,6 +503,7 @@ impl Registry {
                 return Err(7);
             }
             s.records.insert(id.to_string(), (version, record));
+            s.generation = s.generation.wrapping_add(1);
         } else {
             retire_watch_id(s, id);
         }
@@ -651,6 +666,7 @@ impl Registry {
                 if let Ok(Some((v, data))) = reconcile {
                     if data == bytes.as_bytes() {
                         s.records.insert(id.to_string(), (v, record.clone()));
+                        s.generation = s.generation.wrapping_add(1);
                         return Ok(obj(vec![
                             ("record", record),
                             ("revision", num(revision)),
@@ -666,12 +682,15 @@ impl Registry {
                         });
                     if let Some(current) = imported {
                         s.records.insert(id.to_string(), (v, current));
+                        s.generation = s.generation.wrapping_add(1);
                     } else {
                         s.records.remove(id);
+                        s.generation = s.generation.wrapping_add(1);
                         return Err(1004);
                     }
                 } else {
                     s.records.remove(id);
+                    s.generation = s.generation.wrapping_add(1);
                     if confirmed_missing {
                         retire_watch_id(s, id);
                     }
@@ -680,6 +699,7 @@ impl Registry {
             }
         };
         s.records.insert(id.to_string(), (version, record.clone()));
+        s.generation = s.generation.wrapping_add(1);
         Ok(obj(vec![
             ("record", record),
             ("revision", num(revision)),
@@ -702,89 +722,115 @@ impl Registry {
             );
         }
     }
-    fn poll(&self) {
-        let Ok(mut s) = self.state.try_lock() else {
+    fn poll_background(&self) {
+        let Ok(_guard) = self.poll_lock.try_lock() else {
             return;
         };
-        if Instant::now() >= s.m3.refresh_after {
-            if let Err(code) = self.rebuild(&mut s, Instant::now() + Duration::from_secs(2)) {
-                s.m3.complete = false;
-                s.m3.last_error = code;
-                s.m3.refresh_after = Instant::now() + Duration::from_secs(5);
+        self.poll_locked();
+    }
+    #[cfg(any(test, feature = "m3-test-hooks"))]
+    fn poll(&self) {
+        let _guard = self.poll_lock.lock().unwrap();
+        self.poll_locked();
+    }
+    fn poll_locked(&self) {
+        let need_rebuild = {
+            let s = self.state.lock().unwrap();
+            if Instant::now() >= s.m3.refresh_after {
+                Some(s.generation)
+            } else {
+                None
+            }
+        };
+        if let Some(start_gen) = need_rebuild {
+            let fetched = m3::fetch_heads(
+                &self.kv_pipe,
+                &self.namespace,
+                Instant::now() + Duration::from_secs(2),
+            );
+            let mut s = self.state.lock().unwrap();
+            if s.generation == start_gen {
+                if let Err(code) = fetched
+                    .and_then(|(epoch, records)| self.apply_rebuild(&mut s, epoch, records))
+                {
+                    s.m3.complete = false;
+                    s.m3.last_error = code;
+                    s.m3.refresh_after = Instant::now() + Duration::from_secs(5);
+                }
             }
         }
-        self.cleanup_subscriptions(&mut s);
-        let errors = s
-            .watch
-            .values()
-            .filter(|w| w.process.ended().is_err())
-            .count() as u64;
-        s.wait_errors = s.wait_errors.saturating_add(errors);
-        let ended: Vec<_> = s
-            .watch
-            .iter()
-            .filter_map(|(identity, w)| match w.process.ended() {
-                Ok(true) => Some(*identity),
-                _ => None,
-            })
-            .collect();
-        for identity in ended {
-            let watcher = s.watch.remove(&identity).unwrap();
-            let ids = watcher.ids.clone();
-            drop(watcher);
-            s.closed_handles += 1;
-            for id in &ids {
-                s.pending_basis
-                    .entry((identity, id.clone()))
-                    .or_insert("kernel_wait_exact_identity");
+        self.cleanup_subscriptions_unlocked();
+        let pending = {
+            let mut s = self.state.lock().unwrap();
+            let errors = s
+                .watch
+                .values()
+                .filter(|w| w.process.ended().is_err())
+                .count() as u64;
+            s.wait_errors = s.wait_errors.saturating_add(errors);
+            let ended: Vec<_> = s
+                .watch
+                .iter()
+                .filter_map(|(identity, w)| match w.process.ended() {
+                    Ok(true) => Some(*identity),
+                    _ => None,
+                })
+                .collect();
+            for identity in ended {
+                let watcher = s.watch.remove(&identity).unwrap();
+                let ids = watcher.ids.clone();
+                drop(watcher);
+                s.closed_handles += 1;
+                for id in &ids {
+                    s.pending_basis
+                        .entry((identity, id.clone()))
+                        .or_insert("kernel_wait_exact_identity");
+                }
+                let pending = s.pending_down.entry(identity).or_default();
+                pending.extend(ids);
+                pending.sort();
+                pending.dedup();
             }
-            let pending = s.pending_down.entry(identity).or_default();
-            pending.extend(ids);
-            pending.sort();
-            pending.dedup();
-        }
-        if Instant::now() < s.retry_after {
-            return;
-        }
-        let pending: Vec<_> = s
-            .pending_down
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
+            if Instant::now() < s.retry_after {
+                return;
+            }
+            s.pending_down
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect::<Vec<_>>()
+        };
         'pending: for (identity, mut ids) in pending {
             ids.sort();
             ids.dedup();
-            let mut unresolved = Vec::new();
-            let mut iter = ids.into_iter();
-            while let Some(id) = iter.next() {
-                match self.discharge(&mut s, identity, &id) {
+            for id in ids {
+                match self.discharge_unlocked(identity, &id) {
                     Ok(pending::Progress::Complete) => {
-                        s.pending_basis.remove(&(identity, id));
+                        let mut s = self.state.lock().unwrap();
+                        if let Some(list) = s.pending_down.get_mut(&identity) {
+                            list.retain(|entry| entry != &id);
+                            if list.is_empty() {
+                                s.pending_down.remove(&identity);
+                            }
+                        }
+                        s.pending_basis.remove(&(identity, id.clone()));
+                        s.pending_attempts.remove(&(identity, id));
                     }
-                    Ok(pending::Progress::Rebase) => {
-                        unresolved.push(id);
-                    }
+                    Ok(pending::Progress::Rebase) => {}
                     Ok(pending::Progress::Pending(code)) | Err(code) => {
+                        let mut s = self.state.lock().unwrap();
                         s.m3.down_error = code;
-                        unresolved.push(id);
                         s.retry_after = Instant::now() + Duration::from_secs(1);
                         // On backend-wide timeout or store unavailability, stop the batch
-                        // immediately instead of holding Mutex<State> for N * 500ms.
+                        // immediately instead of spinning N * 500ms against an unreachable store.
                         // Per-record errors (6/1004/14/16/etc.) allow healthy siblings to settle.
                         if matches!(code, 5 | 1003) {
-                            unresolved.extend(iter);
-                            s.pending_down.insert(identity, unresolved);
                             break 'pending;
                         }
                     }
                 }
             }
-            if unresolved.is_empty() {
-                s.pending_down.remove(&identity);
-            } else {
-                s.pending_down.insert(identity, unresolved);
-            }
         }
+        let mut s = self.state.lock().unwrap();
         let active: std::collections::HashSet<_> = s
             .pending_down
             .iter()
@@ -1105,12 +1151,7 @@ impl Registry {
         {
             return error(3, "codec_id_type_or_size");
         }
-        let registration = request.get("registration_id").s();
-        let registration = if registration.is_empty() {
-            "caller"
-        } else {
-            registration
-        };
+        let registration = default_registration_id(op, request.get("registration_id").s());
         if registration.len() > 128 {
             return error(3, "registration_id");
         }
@@ -1503,6 +1544,102 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1200),
             "poll() should break on first failure instead of spinning N*500ms (elapsed={elapsed:?})"
+        );
+    }
+    #[test]
+    fn omitted_registration_id_defaults_match_cli_for_launcher_and_host() {
+        assert_eq!(default_registration_id("register_launcher", ""), "launcher");
+        assert_eq!(default_registration_id("register", ""), "caller");
+        assert_eq!(default_registration_id("unregister", ""), "caller");
+        assert_eq!(
+            default_registration_id("register_launcher", "custom"),
+            "custom"
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn poll_blocking_on_slow_backend_does_not_starve_foreground_health() {
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::os::windows::io::FromRawHandle;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type Handle = *mut c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                n: *const u16,
+                mode: u32,
+                flags: u32,
+                instances: u32,
+                out: u32,
+                input: u32,
+                timeout: u32,
+                security: *mut c_void,
+            ) -> Handle;
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pipe_name = format!(
+            r"\\.\pipe\membus-agent-registry-poll-nonstarve-{}-{nonce}",
+            std::process::id()
+        );
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                3 | 0x80000 | 0x40000000,
+                8,
+                1,
+                65536,
+                65536,
+                1000,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw as isize, -1, "CreateNamedPipeW failed");
+        let mut server = crate::pipe_io::Pipe::new(unsafe { File::from_raw_handle(raw) }, 5000);
+        let connected = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let c_flag = connected.clone();
+        let r_flag = release.clone();
+        let server_thread = std::thread::spawn(move || {
+            if server.connect().is_ok() {
+                c_flag.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !r_flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(server);
+        });
+        let r = Registry::new(pipe_name, "test".into());
+        let poller_reg = r.clone();
+        let poller = std::thread::spawn(move || {
+            poller_reg.poll();
+        });
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !connected.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < wait_until,
+                "poll() did not connect to stalled backend pipe"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // poll() is now blocked waiting for HELLO reply (up to 2s).
+        // Foreground health with a short 100ms budget must still succeed immediately.
+        let req = obj(vec![("op", st("health")), ("deadline_ms", num(100))]);
+        let started = Instant::now();
+        let (code, body) = r.dispatch(6, req.encode().as_bytes());
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        let _ = poller.join();
+        assert_eq!(code, 0, "health failed while poll() blocked: {body:?}");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "foreground health starved while poll() blocked in IPC (elapsed={elapsed:?})"
         );
     }
 }

@@ -22,8 +22,6 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[path = "../src/pipe_io.rs"]
-mod pipe_io;
 #[path = "../src/transport.rs"]
 mod transport;
 struct Owned(Child);
