@@ -1,13 +1,18 @@
 [package]
 name = "membus-agent-registry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-
-[features]
-m3-test-hooks = []
+description = "Thin typed agent lifecycle registry and OS kernel process watcher over membus v2"
 
 [dependencies]
-membus = { git = "https://github.com/nestharus/membus", rev = "767e078aebf2f584e464c6e87bf296267125e3cc" }
+membus = { git = "https://github.com/nestharus/membus", rev = "195d00d53d5a2231ab75d08911e214d2ab56bf2b" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [profile.release]
 panic = "unwind"

@@ -1,53 +1,60 @@
 # membus-agent-registry
 
-A generic Rust lifecycle registry on membus. Agents register session ids, exact kernel process identities, sockets and opaque caller tags. M1/M2 implement the CLI, Rust client, conditional persisted events and shared Windows process watchers. [REGISTRY1.md](docs/REGISTRY1.md) describes the realized protocol and bounds.
+A thin, typed Rust agent lifecycle registry library and event-driven OS kernel
+process watcher built directly on `membus` v2.
 
-M3 source implements bounded reconstruction, watcher reattachment, pinned lookups/counts and committed-head wakes. Source qualification covers finite isolated histories; compatible installed store release, caller enrollment and continuing reconciliation remain separate adoption duties. Coverage is registered-only and supplies diagnostic lifecycle facts without process-tree or kill authority.
+## Design
 
-The Rust storage backend consumes the pinned public membus resident client; its former private KV wire implementation is deleted. [Shared client integration](docs/SHARED_KV_CLIENT.md) records the policy boundary, uncertainty and native qualification.
+`membus-agent-registry` eliminates any standalone proxy daemon, in-memory view
+cache, subscription table, or 20 ms polling loop. Callers talk directly to a
+`membus` v2 server through [`AgentRegistryV2`]:
 
-The CLI admits complete syntax before process lookup or service startup. Service
-syntax is exactly:
+- **Atomic KV + Secondary Indexes (`commit_indexed_tx`):** Each agent is stored
+  as a typed JSON [`AgentRecord`] at `agent/<hex_id>` with optimistic
+  `VersionGuard` compare-and-swap and declarative ordered secondary indexes
+  maintained atomically in RocksDB:
+  - `idx_ord("by_pid")`: `(pid_be, creation_be, id)` for O(log N) process lookups.
+  - `idx_ord("by_state")`: `(state, id)` for O(log N) paginated listings and state counts.
+  - `idx_ord("by_tag")`: `(tag_key, tag_value, id)` for O(log N) tag queries.
+- **Consistent Paginated Reads (`open_snapshot`):** Multi-page queries and counts
+  execute against a server-pinned RocksDB MVCC snapshot (`AgentSnapshot`),
+  requiring zero client-side RAM cache.
+- **Live Push Updates (`SignalBroker`):** `AgentRegistryV2::subscribe` wraps
+  `subscribe_each_change` on the `agent/` prefix. When a subscriber falls behind
+  a trimmed log horizon or across a server restart, `AgentSubscription::next_event`
+  returns `RegistryError::Gap`, and `AgentSubscription::resync_from_snapshot`
+  atomically rebuilds state from a pinned snapshot and resumes streaming.
+- **Liveness & Singleton Fencing (`LeaseManager`):** `acquire_lease`,
+  `renew_lease`, `release_lease`, `inspect_lease` (returning token-free
+  `LeaseInfo`), and `register_host_fenced` / `register_launcher_fenced` enforce
+  monotonic lease-generation fencing across `CF_LEASE` and `CF_KV` inside the
+  same atomic `commit_indexed_tx`.
+- **Event-Driven Kernel Process Watcher (`ProcessWatcher`):** On Windows, opens
+  exact process identities with `OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)`
+  and `GetProcessTimes` (anti-PID-reuse), shares one kernel handle per
+  `(pid, creation_filetime)` across all attached agents inside bounded watcher
+  shards, blocks natively in `WaitForMultipleObjects` with an auto-reset wake
+  event (zero busy-polling), closes handles immediately on exit or shutdown, and
+  publishes `kernel-down` via `commit_indexed_tx`. Inaccessible processes never
+  produce false down transitions.
 
-```text
-membus-agent-registry serve tcp|pipe ADDRESS --membus-pipe PIPE NAMESPACE
+## Layout
+
+- `src/lib.rs` — public facade re-exporting `AgentRegistryV2`, `AgentSnapshot`,
+  `AgentSubscription`, `ProcessWatcher`, and typed domain models.
+- `src/types.rs` — `AgentRecord`, `RegistrationEntry`, `ProcessIdentity`,
+  validation rules, and ordered secondary-index key encoders.
+- `src/registry.rs` — `AgentRegistryV2`, `AgentSnapshot`, and `AgentSubscription`.
+- `src/platform.rs` — slim Win32 kernel process handle, `GetProcessTimes`, and
+  blocking `WaitForMultipleObjects` primitives (with safe non-Windows fallback).
+- `src/watcher.rs` — bounded sharded `ProcessWatcher` publishing `kernel-down`.
+- `src/main.rs` — thin CLI client connecting directly to a `membus` v2 endpoint.
+- `tests/v2_integration.rs` — self-contained integration suite against an
+  ephemeral in-process `membus` v2 server.
+
+## Verification
+
+```sh
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --no-fail-fast
 ```
-
-The transport, required flag, address shape, backing named-pipe address and
-nonempty namespace are checked before singleton acquisition and registry worker
-creation. TCP accepts loopback socket addresses and hostname/port forms; hostname
-resolution and listener availability remain later transport operations. The
-service and named-pipe operations require Windows.
-
-Client commands remain register, register_launcher, unregister, get, inspect_host,
-by_process, list, counts, health, subscribe and unsubscribe. Their existing
-positional forms and options remain supported. Repeated client options keep the
-last value. Opaque tag/cursor/token data and server-owned domain refusals remain
-server concerns; numeric CLI operands are parsed before process lookup. Caller
-PID fallback, launcher registration default, process-derived creation time and
-automatic operation-ID normalization retain their existing policy. An explicit
-operation ID still suppresses that automatic creation-time lookup. Deadline
-clamping for the connection does not rewrite the requested wire deadline.
-
-golden accepts exactly one JSON operand and emits the existing frame hex.
-Unknown commands report the complete operation list. Invalid static syntax
-returns the ordinary CLI error status without readiness output. Later listener
-or backend failures are separate startup outcomes: the existing readiness
-diagnostic follows registry construction and does not prove listener binding or
-operating acceptance.
-
-The selected tests/cli_admission.rs target exercises syntax and request assembly
-with explicit/inert identity inputs. It does not qualify Windows transport,
-resident storage or continuing service lifetime.
-
-## Source and test layout
-
-- `src/lib.rs` — public crate facade preserving top-level re-exports (`Registry`, `SubscriptionReply`, `client`, `json`, `native`, `pipe_io`, `frame`, `reply`, `sha256_hex`, `MAX_FRAME`, `MAX_TAGS`).
-- `src/registry/` — core registry lifecycle (`mod.rs`), derived views, queries, summaries, and subscription tracking (`views.rs`), and pending kernel-down publication reconciliation (`pending.rs`).
-- `src/protocol/` — Registry/1 opcodes, refusal codes, frame encoding, SHA-256 helper (`mod.rs`), and strict JSON AST/codec (`json.rs`).
-- `src/store/` — outbound `membus` KV repository policy (`mod.rs`).
-- `src/client/` — published Registry/1 client SDK (`mod.rs`).
-- `src/transport/` — Windows overlapped named-pipe IPC (`mod.rs`, `pipe_io.rs`).
-- `src/platform/` — Windows process, handle, security-identifier, and singleton FFI (`mod.rs`, `native.rs`).
-- `src/daemon/` and `src/main.rs` — binary-only CLI parser (`cli.rs`), TCP/named-pipe server listeners (`listener.rs`), and thin daemon entrypoint (`main.rs`).
-- `tests/` — unified external test tree covering wire protocol (`protocol.rs`), core registry and store error mapping (`domain_core.rs`), derived views and subscription state (`views.rs`), CLI syntax admission (`cli_admission.rs`), daemon listener disconnect resilience (`daemon_transport.rs`), and live-resident Windows receiving suites (`shared_backend.rs`, `m3.rs`, `m3_receiving.rs`). Inline `#[cfg(test)]` suites in `src/` are limited strictly to private white-box mock-transport and Win32 FFI completion tests in `src/client/mod.rs` and `src/transport/pipe_io.rs`, with no duplicated behavioral test homes across `src/` and `tests/`.

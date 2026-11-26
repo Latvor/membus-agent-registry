@@ -1,0 +1,841 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use membus::{
+    Client, ExpectedVersion, MembusServer, RocksDbStorage, ServerConfig, ServerHandle,
+    SignalBroker, SignalConfig, SignalKind, SignalPublisher, SignalRing, StorageConfig,
+    StorageEngine,
+};
+use membus_agent_registry::{
+    current_process_identity, inspect_live_pid, native_handle_count, AgentRegistryV2, AgentState,
+    DownBasis, EventKind, ProcessIdentity, ProcessWatcher, RegisterRequest, RegistryError,
+    UnregisterRequest, WatcherConfig,
+};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::time::timeout;
+
+struct TestEnv {
+    _dir: TempDir,
+    storage: Arc<RocksDbStorage>,
+    _server_handle: ServerHandle,
+    registry: AgentRegistryV2,
+}
+
+impl TestEnv {
+    async fn start() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .expect("open rocksdb"),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig::default(),
+        );
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let server_handle = server.bind_tcp(addr).await.expect("bind tcp");
+        let client = Client::connect(server_handle.endpoint())
+            .await
+            .expect("connect client");
+        let registry = AgentRegistryV2::new(client, "agents-test");
+        Self {
+            _dir: dir,
+            storage,
+            _server_handle: server_handle,
+            registry,
+        }
+    }
+}
+
+#[tokio::test]
+async fn atomic_register_transition_cas_and_host_supersession() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    // 1. Register launcher -> Pending.
+    let launcher_proc = ProcessIdentity::new(1001, 555_001);
+    let mut launcher_req = RegisterRequest::new("agent-alpha", launcher_proc);
+    launcher_req.tags.insert("role".into(), json!("worker"));
+    launcher_req.tags.insert("pool".into(), json!("blue"));
+    let v1 = reg
+        .register_launcher(launcher_req)
+        .await
+        .expect("register launcher");
+    assert_eq!(v1.record.state, AgentState::Pending);
+    assert_eq!(v1.record.revision, 1);
+    assert_eq!(v1.record.last_event, EventKind::LauncherPending);
+
+    // 2. Host joins -> Up, merges tags without losing launcher tags.
+    let host_proc = ProcessIdentity::new(2002, 555_002);
+    let mut host_req = RegisterRequest::new("agent-alpha", host_proc);
+    host_req.socket = Some("tcp://127.0.0.1:9001".into());
+    host_req.codec_id = Some("jsonrpc/2".into());
+    host_req.tags.insert("pool".into(), json!("green"));
+    host_req.tags.insert("model".into(), json!("fast"));
+    host_req.expected_kv_version = Some(v1.kv_version);
+    let v2 = reg.register_host(host_req).await.expect("register host");
+    assert_eq!(v2.record.state, AgentState::Up);
+    assert_eq!(v2.record.revision, 2);
+    assert_eq!(v2.record.tags.get("role"), Some(&json!("worker")));
+    assert_eq!(v2.record.tags.get("pool"), Some(&json!("green")));
+    assert_eq!(v2.record.tags.get("model"), Some(&json!("fast")));
+    assert_eq!(v2.record.socket.as_deref(), Some("tcp://127.0.0.1:9001"));
+
+    // 3. Stale CAS precondition fails cleanly with Conflict.
+    let mut stale_req = RegisterRequest::new("agent-alpha", host_proc);
+    stale_req.expected_kv_version = Some(v1.kv_version);
+    let err = reg
+        .register_host(stale_req)
+        .await
+        .expect_err("stale kv_version must fail");
+    assert!(matches!(err, RegistryError::Conflict(_)));
+
+    // 4. Unregister host while launcher is still Up -> transitions cleanly back to Pending.
+    let mut unreg_host = UnregisterRequest::new("agent-alpha", host_proc);
+    unreg_host.expected_revision = Some(v2.record.revision);
+    let v3 = reg.unregister(unreg_host).await.expect("unregister host");
+    assert_eq!(v3.record.state, AgentState::Pending);
+    assert_eq!(v3.record.revision, 3);
+
+    // 5. Replacement host supersedes now-down host, incrementing generation while keeping live launcher.
+    let host2_proc = ProcessIdentity::new(3003, 555_003);
+    let v4 = reg
+        .register_host(RegisterRequest::new("agent-alpha", host2_proc))
+        .await
+        .expect("supersede dead host");
+    assert_eq!(v4.record.state, AgentState::Up);
+    assert_eq!(v4.record.generation, 2);
+    assert_eq!(v4.record.process, host2_proc);
+    assert_eq!(v4.record.registrations.len(), 2);
+
+    // 6. Unregister both host2 and launcher -> Down with CallerReported.
+    let v5 = reg
+        .unregister(UnregisterRequest::new("agent-alpha", host2_proc))
+        .await
+        .expect("unregister host2");
+    assert_eq!(v5.record.state, AgentState::Pending);
+
+    let mut unreg_launcher = UnregisterRequest::new("agent-alpha", launcher_proc);
+    unreg_launcher.registration_id = Some("launcher".into());
+    let v6 = reg
+        .unregister(unreg_launcher)
+        .await
+        .expect("unregister launcher");
+    assert_eq!(v6.record.state, AgentState::Down);
+    assert_eq!(v6.record.down_basis, Some(DownBasis::CallerReported));
+}
+
+#[tokio::test]
+async fn ordered_indexes_by_pid_by_state_by_tag_pagination_and_retraction() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    let shared_proc = ProcessIdentity::new(4242, 999_001);
+    for i in 1..=5u32 {
+        let id = format!("svc-{i:02}");
+        let mut req = RegisterRequest::new(&id, if i <= 2 { shared_proc } else { ProcessIdentity::new(4242, 999_000 + u64::from(i)) });
+        req.tags.insert("tier".into(), json!(if i % 2 == 0 { "even" } else { "odd" }));
+        req.tags.insert("env".into(), json!("prod"));
+        if i == 5 {
+            reg.register_launcher(req).await.expect("register launcher");
+        } else {
+            reg.register_host(req).await.expect("register host");
+        }
+    }
+
+    // 1. `by_pid` exact `(pid, creation_filetime)` finds only svc-01 & svc-02.
+    let exact = reg
+        .by_process(4242, Some(999_001), None, 10)
+        .await
+        .expect("by_process exact");
+    let exact_ids: Vec<&str> = exact.items.iter().map(|v| v.record.id.as_str()).collect();
+    assert_eq!(exact_ids, vec!["svc-01", "svc-02"]);
+
+    // 2. `by_pid` with PID-only prefix paginates all 5 records (limit=2 per page).
+    let snap = reg.open_snapshot().await.expect("open snap");
+    let mut collected = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let p = snap
+            .by_process(4242, None, cursor, 2)
+            .await
+            .expect("by_process page");
+        pages += 1;
+        collected.extend(p.items.into_iter().map(|v| v.record.id));
+        if !p.truncated {
+            break;
+        }
+        cursor = p.next_cursor;
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected, vec!["svc-01", "svc-02", "svc-03", "svc-04", "svc-05"]);
+
+    // 3. `by_state` counts and filtered listing.
+    let counts = snap.counts().await.expect("counts");
+    assert_eq!(counts.up, 4);
+    assert_eq!(counts.pending, 1);
+    assert_eq!(counts.down, 0);
+    assert_eq!(counts.total, 5);
+
+    let pending_page = snap
+        .list_by_state(Some(AgentState::Pending), None, 10)
+        .await
+        .expect("list pending");
+    assert_eq!(pending_page.items.len(), 1);
+    assert_eq!(pending_page.items[0].record.id, "svc-05");
+
+    // 4. `by_tag` key-only and exact `(key, value)` queries.
+    let odd = snap
+        .by_tag("tier", Some("odd"), None, 10)
+        .await
+        .expect("by_tag odd");
+    let odd_ids: Vec<&str> = odd.items.iter().map(|v| v.record.id.as_str()).collect();
+    assert_eq!(odd_ids, vec!["svc-01", "svc-03", "svc-05"]);
+
+    let all_tier = snap
+        .by_tag("tier", None, None, 10)
+        .await
+        .expect("by_tag all tier");
+    assert_eq!(all_tier.items.len(), 5);
+    snap.close().await.expect("close snap");
+
+    // 5. Mutate svc-01 tags + transition to Down, and delete svc-02 -> zero orphan postings!
+    let v1 = reg.get("svc-01").await.expect("get").expect("exists");
+    let mut retag = RegisterRequest::new("svc-01", shared_proc);
+    retag.tags.insert("tier".into(), json!("retired"));
+    retag.expected_kv_version = Some(v1.kv_version);
+    reg.register_host(retag).await.expect("retag svc-01");
+    reg.unregister(UnregisterRequest::new("svc-01", shared_proc))
+        .await
+        .expect("down svc-01");
+    reg.delete_agent("svc-02", ExpectedVersion::Any)
+        .await
+        .expect("delete svc-02");
+
+    let odd_after = reg
+        .by_tag("tier", Some("odd"), None, 10)
+        .await
+        .expect("odd after");
+    let odd_after_ids: Vec<&str> = odd_after.items.iter().map(|v| v.record.id.as_str()).collect();
+    assert_eq!(odd_after_ids, vec!["svc-03", "svc-05"]);
+
+    let counts_after = reg.counts().await.expect("counts after");
+    assert_eq!(counts_after.up, 2);
+    assert_eq!(counts_after.pending, 1);
+    assert_eq!(counts_after.down, 1);
+    assert_eq!(counts_after.total, 4);
+}
+
+#[tokio::test]
+async fn mvcc_snapshot_consistency_across_concurrent_mutations() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    for i in 1..=4u32 {
+        reg.register_host(RegisterRequest::new(
+            format!("snap-{i}"),
+            ProcessIdentity::new(5000 + i, 100 + u64::from(i)),
+        ))
+        .await
+        .expect("register");
+    }
+
+    // Pin MVCC snapshot before mutations.
+    let snap = reg.open_snapshot().await.expect("open snapshot");
+    let p1 = snap
+        .list_by_state(Some(AgentState::Up), None, 2)
+        .await
+        .expect("page 1");
+    assert_eq!(p1.items.len(), 2);
+    assert!(p1.truncated);
+
+    // Concurrently down snap-3 and insert snap-5 AFTER snapshot opened.
+    reg.unregister(UnregisterRequest::new(
+        "snap-3",
+        ProcessIdentity::new(5003, 103),
+    ))
+    .await
+    .expect("down snap-3");
+    reg.register_host(RegisterRequest::new(
+        "snap-5",
+        ProcessIdentity::new(5005, 105),
+    ))
+    .await
+    .expect("insert snap-5");
+
+    // Page 2 and counts on the pinned snapshot MUST reflect the exact pre-mutation view!
+    let p2 = snap
+        .list_by_state(Some(AgentState::Up), p1.next_cursor, 10)
+        .await
+        .expect("page 2");
+    let p2_ids: Vec<&str> = p2.items.iter().map(|v| v.record.id.as_str()).collect();
+    assert_eq!(p2_ids, vec!["snap-3", "snap-4"]);
+    let snap_counts = snap.counts().await.expect("snap counts");
+    assert_eq!(snap_counts.up, 4);
+    assert_eq!(snap_counts.down, 0);
+    snap.close().await.expect("close snap");
+
+    // Fresh read sees the committed post-mutation state.
+    let live_counts = reg.counts().await.expect("live counts");
+    assert_eq!(live_counts.up, 4);
+    assert_eq!(live_counts.down, 1);
+    assert_eq!(live_counts.total, 5);
+}
+
+#[tokio::test]
+async fn lease_manager_fencing_and_token_free_lease_info() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    // 1. Acquire singleton lease -> gen 1.
+    let g1 = reg
+        .acquire_lease("host:primary", "node-A", 10_000)
+        .await
+        .expect("acquire gen 1");
+    assert_eq!(g1.generation, 1);
+    assert!(!g1.token.is_empty());
+
+    // 2. Competing holder rejected with LeaseHeld.
+    let held = reg
+        .acquire_lease("host:primary", "node-B", 10_000)
+        .await
+        .expect_err("must reject while held");
+    assert!(matches!(
+        held,
+        RegistryError::LeaseHeld { generation: 1, .. }
+    ));
+
+    // 3. inspect_lease returns token-free LeaseInfo (never leaks secret token!).
+    let info = reg
+        .inspect_lease("host:primary")
+        .await
+        .expect("inspect")
+        .expect("active");
+    assert_eq!(info.holder, "node-A");
+    assert_eq!(info.generation, 1);
+    let info_json = serde_json::to_value(&info).expect("serialize LeaseInfo");
+    assert!(info_json.get("token").is_none());
+    assert!(!info_json.to_string().contains(&g1.token));
+
+    // 4. Renew lease and perform fenced write under gen 1.
+    let g1 = reg.renew_lease(&g1, 10_000).await.expect("renew gen 1");
+    let v1 = reg
+        .register_host_fenced(
+            RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001)),
+            &g1,
+        )
+        .await
+        .expect("fenced write gen 1");
+    assert_eq!(v1.record.lease_generation, Some(1));
+    assert_eq!(v1.record.lease_resource.as_deref(), Some("host:primary"));
+
+    // 4a. Unfenced overwrite against a lease-fenced agent is rejected!
+    let unfenced_err = reg
+        .register_host(RegisterRequest::new(
+            "fenced-agent",
+            ProcessIdentity::new(7001, 7001),
+        ))
+        .await
+        .expect_err("unfenced overwrite against fenced agent must fail");
+    assert!(matches!(unfenced_err, RegistryError::Conflict(_)));
+
+    // 4b. Cross-resource grant spoofing is rejected!
+    let other_grant = reg
+        .acquire_lease("host:other", "attacker", 10_000)
+        .await
+        .expect("acquire other resource");
+    let spoof_err = reg
+        .register_host_fenced(
+            RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001)),
+            &other_grant,
+        )
+        .await
+        .expect_err("cross-resource lease grant must be rejected");
+    assert!(matches!(spoof_err, RegistryError::Conflict(_)));
+
+    // 4c. Cross-namespace lease grant is rejected across renew/release/validate/fenced write!
+    let mut foreign_grant = g1.clone();
+    foreign_grant.namespace = "other-namespace".to_owned();
+    assert!(matches!(
+        reg.renew_lease(&foreign_grant, 10_000).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reg.release_lease(&foreign_grant).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reg.validate_lease(&foreign_grant).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reg.register_host_fenced(
+            RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001)),
+            &foreign_grant,
+        )
+        .await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+
+    // 5. Release gen 1, node-B acquires gen 2 WITHOUT writing any agent yet ->
+    //    `acquire_lease` immediately advances CF_KV fence to 2, closing the TOCTOU window!
+    reg.release_lease(&g1).await.expect("release gen 1");
+    assert!(reg.inspect_lease("host:primary").await.expect("inspect").is_none());
+
+    let g2 = reg
+        .acquire_lease("host:primary", "node-B", 10_000)
+        .await
+        .expect("acquire gen 2");
+    assert_eq!(g2.generation, 2);
+
+    // Verify CF_KV fence already advanced to 2 BEFORE node-B performs any agent write!
+    let fence_raw = env
+        .storage
+        .get(
+            reg.namespace(),
+            &membus_agent_registry::lease_fence_key("host:primary").expect("fence key"),
+        )
+        .expect("get fence")
+        .expect("fence exists");
+    assert_eq!(fence_raw.value, 2u64.to_be_bytes());
+
+    // Zombie node-A trying to write with stale gen 1 BEFORE node-B writes MUST fail closed!
+    let mut early_zombie = RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001));
+    early_zombie.tags.insert("owner".into(), json!("zombie-early"));
+    let early_err = reg
+        .register_host_fenced(early_zombie, &g1)
+        .await
+        .expect_err("post-acquire pre-write stale holder must be rejected");
+    assert!(matches!(early_err, RegistryError::Conflict(_)));
+
+    // Now node-B writes cleanly with gen 2.
+    let mut req2 = RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001));
+    req2.tags.insert("owner".into(), json!("node-B"));
+    let v2 = reg
+        .register_host_fenced(req2, &g2)
+        .await
+        .expect("fenced write gen 2");
+    assert_eq!(v2.record.lease_generation, Some(2));
+
+    // 6. Zombie node-A still rejected after node-B writes.
+    let mut zombie = RegisterRequest::new("fenced-agent", ProcessIdentity::new(7001, 7001));
+    zombie.tags.insert("owner".into(), json!("zombie-A"));
+    let err = reg
+        .register_host_fenced(zombie, &g1)
+        .await
+        .expect_err("stale lease generation must be rejected");
+    assert!(matches!(err, RegistryError::Conflict(_)));
+
+    // Stored record remains owned by node-B.
+    let current = reg
+        .get("fenced-agent")
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(current.record.tags.get("owner"), Some(&json!("node-B")));
+    assert_eq!(current.record.lease_generation, Some(2));
+}
+
+#[tokio::test]
+async fn signal_broker_push_wakes_and_gap_resync() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    // 1. Live push subscription receives Put & Delete events immediately.
+    let mut sub = reg.subscribe(0, 0).await.expect("subscribe live");
+    let initial_epoch = sub.epoch();
+
+    let v1 = reg
+        .register_host(RegisterRequest::new(
+            "push-1",
+            ProcessIdentity::new(8001, 8001),
+        ))
+        .await
+        .expect("register push-1");
+
+    let ev1 = timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("timeout ev1")
+        .expect("ok ev1")
+        .expect("some ev1");
+    assert_eq!(ev1.agent_id, "push-1");
+    assert_eq!(ev1.kind, SignalKind::Put);
+    assert_eq!(ev1.kv_version, v1.kv_version);
+    assert_eq!(
+        ev1.record_hint.as_ref().map(|r| r.state),
+        Some(AgentState::Up)
+    );
+    let seq_after_first = ev1.seq;
+
+    // 2. Emit 15 more writes and trim CF_LOG past `seq_after_first`.
+    let mut latest_seq = seq_after_first;
+    for i in 2..=16u32 {
+        reg.register_host(RegisterRequest::new(
+            format!("push-{i:02}"),
+            ProcessIdentity::new(8000 + i, 8000 + u64::from(i)),
+        ))
+        .await
+        .expect("register burst");
+        latest_seq = env.storage.latest_seq();
+    }
+
+    // Trim log right up to latest_seq so `seq_after_first` is strictly behind the horizon.
+    env.storage
+        .trim_log_before(latest_seq)
+        .expect("trim log before latest");
+
+    // Attempting to resume behind the trimmed horizon returns explicit Gap.
+    let gap_err = reg
+        .subscribe(initial_epoch, seq_after_first)
+        .await
+        .err()
+        .expect("expected explicit Gap on trimmed horizon");
+    assert!(matches!(
+        gap_err,
+        RegistryError::Gap {
+            earliest_available_seq,
+            current_epoch,
+        } if earliest_available_seq == latest_seq && current_epoch == initial_epoch
+    ));
+
+    // Wrong epoch also returns explicit Gap.
+    let epoch_gap = reg
+        .subscribe(initial_epoch.wrapping_add(99), 0)
+        .await
+        .err()
+        .expect("expected explicit Gap on epoch mismatch");
+    assert!(matches!(epoch_gap, RegistryError::Gap { .. }));
+
+    // 3. Recover cleanly via MVCC snapshot resync and resume receiving live push events.
+    let (resync, mut resumed) = reg
+        .resync_and_subscribe()
+        .await
+        .expect("resync_and_subscribe");
+    assert_eq!(resync.agents.len(), 16);
+
+    reg.delete_agent("push-1", ExpectedVersion::Any)
+        .await
+        .expect("delete push-1");
+
+    let post_resync = timeout(Duration::from_secs(2), resumed.next_event())
+        .await
+        .expect("timeout post resync")
+        .expect("ok post resync")
+        .expect("some post resync");
+    assert_eq!(post_resync.agent_id, "push-1");
+    assert_eq!(post_resync.kind, SignalKind::Delete);
+
+    // In-place `resync_from_snapshot()` on an existing handle also reflects the updated 15-agent state.
+    let resync2 = resumed
+        .resync_from_snapshot()
+        .await
+        .expect("in-place resync_from_snapshot");
+    assert_eq!(resync2.agents.len(), 15);
+
+    // `subscribe(0, 0)` starts from current head (does NOT replay the 15 prior agents!).
+    let mut head_sub = reg.subscribe(0, 0).await.expect("subscribe from head");
+    reg.register_host(RegisterRequest::new(
+        "post-head",
+        ProcessIdentity::new(8999, 8999),
+    ))
+    .await
+    .expect("register post-head");
+    let head_ev = timeout(Duration::from_secs(2), head_sub.next_event())
+        .await
+        .expect("timeout head_ev")
+        .expect("ok head_ev")
+        .expect("some head_ev");
+    assert_eq!(head_ev.agent_id, "post-head");
+}
+
+#[tokio::test]
+async fn launcher_last_kernel_down_sets_down_basis_on_pending_to_down() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    let launcher_proc = ProcessIdentity::new(9101, 9101);
+    let host_proc = ProcessIdentity::new(9102, 9102);
+
+    reg.register_launcher(RegisterRequest::new("launcher-last", launcher_proc))
+        .await
+        .expect("register launcher");
+    reg.register_host(RegisterRequest::new("launcher-last", host_proc))
+        .await
+        .expect("register host");
+
+    // Host explicitly unregisters -> Pending (down_basis cleared).
+    let pending = reg
+        .unregister(UnregisterRequest::new("launcher-last", host_proc))
+        .await
+        .expect("unregister host");
+    assert_eq!(pending.record.state, AgentState::Pending);
+    assert_eq!(pending.record.down_basis, None);
+
+    // Launcher dies via kernel observation -> transitions Pending -> Down with kernel down_basis!
+    let downed = reg
+        .publish_kernel_down(
+            "launcher-last",
+            launcher_proc,
+            DownBasis::KernelWaitExactIdentity,
+        )
+        .await
+        .expect("publish kernel down")
+        .expect("updated");
+    assert_eq!(downed.record.state, AgentState::Down);
+    assert_eq!(downed.record.last_event, EventKind::KernelDown);
+    assert_eq!(
+        downed.record.down_basis,
+        Some(DownBasis::KernelWaitExactIdentity)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn watcher_exit_vs_unwatch_race_and_shard_limit_guard() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 1. Verify `wait_for_any` returns Err (never panics) when slice exceeds MAX_PROCESSES_PER_SHARD.
+    let wake = membus_agent_registry::platform::WakeEvent::new().expect("wake event");
+    let me = current_process_identity().expect("current identity");
+    let mut too_many = Vec::with_capacity(membus_agent_registry::platform::MAX_PROCESSES_PER_SHARD + 1);
+    for _ in 0..=membus_agent_registry::platform::MAX_PROCESSES_PER_SHARD {
+        too_many.push(
+            membus_agent_registry::ProcessHandle::open(me.pid, Some(me.creation_filetime))
+                .expect("open self"),
+        );
+    }
+    let err = membus_agent_registry::platform::wait_for_any(&wake, &too_many)
+        .expect_err("must reject > MAX_PROCESSES_PER_SHARD without panicking");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    drop(too_many);
+
+    // 2. Rapid exit-vs-unwatch race must never double-decrement shard count or deadlock on Drop.
+    let env = TestEnv::start().await;
+    let watcher = ProcessWatcher::spawn(env.registry.clone(), WatcherConfig::default())
+        .expect("spawn watcher");
+
+    for round in 0..6u32 {
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let id = format!("race-unwatch-{round}");
+        let ident = inspect_live_pid(child.id()).expect("inspect child");
+        watcher.watch(&id, ident).expect("watch");
+        // Race kill and unwatch concurrently!
+        let _ = child.kill();
+        watcher.unwatch_agent(&id).expect("unwatch");
+        let _ = child.wait();
+    }
+
+    // Confirm watcher stays healthy for subsequent watches and shuts down cleanly without deadlock.
+    watcher.watch("after-race-self", me).expect("watch self");
+    assert_eq!(watcher.stats().watched_processes, 1);
+    watcher.unwatch_agent("after-race-self").expect("unwatch self");
+    assert_eq!(watcher.stats().watched_processes, 0);
+    watcher.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn real_child_process_watcher_publishes_kernel_down_with_zero_handle_leak() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let env = TestEnv::start().await;
+    let reg = env.registry.clone();
+
+    let handles_baseline = native_handle_count();
+    let watcher = ProcessWatcher::spawn(
+        reg.clone(),
+        WatcherConfig {
+            max_watched_processes: 16,
+            max_agents_per_process: 8,
+        },
+    )
+    .expect("spawn watcher");
+
+    // Subscribe so we get instant push notification of `kernel-down` with zero polling!
+    let mut sub = reg.subscribe(0, 0).await.expect("subscribe");
+
+    // Spawn a real quiescent child process with CREATE_NO_WINDOW (never flashes a console window).
+    let mut child = Command::new("cmd.exe")
+        .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn child process");
+
+    let child_pid = child.id();
+    let child_identity = inspect_live_pid(child_pid).expect("inspect live child");
+    let current_identity = current_process_identity().expect("current process identity");
+
+    // Agent 1: host-only on child process.
+    reg.register_host(RegisterRequest::new("child-host-only", child_identity))
+        .await
+        .expect("register child-host-only");
+
+    // Agent 2: launcher on current (still-live) process + host on child process.
+    reg.register_launcher(RegisterRequest::new("child-with-launcher", current_identity))
+        .await
+        .expect("register launcher");
+    reg.register_host(RegisterRequest::new("child-with-launcher", child_identity))
+        .await
+        .expect("register host on child");
+
+    // Watch both agents on the SAME child_identity -> shares ONE kernel handle!
+    watcher
+        .watch("child-host-only", child_identity)
+        .expect("watch host-only");
+    watcher
+        .watch("child-with-launcher", child_identity)
+        .expect("watch with-launcher");
+
+    let stats_active = watcher.stats();
+    assert_eq!(stats_active.watched_processes, 1);
+    assert_eq!(stats_active.watched_agent_ids, 2);
+    assert_eq!(stats_active.shard_threads, 1);
+
+    // Drain initial registration events from subscription.
+    for _ in 0..3 {
+        let _ = timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("drain initial")
+            .expect("ok");
+    }
+
+    // Kill child process and wait for OS exit.
+    child.kill().expect("kill child");
+    let _ = child.wait();
+
+    // Receive BOTH `kernel-down` events via SignalBroker push (no polling sleep!).
+    let mut kernel_downs = BTreeMap::new();
+    for _ in 0..2 {
+        let ev = timeout(Duration::from_secs(5), sub.next_event())
+            .await
+            .expect("kernel-down push timeout")
+            .expect("ok")
+            .expect("event");
+        if let Some(rec) = ev.record_hint {
+            kernel_downs.insert(ev.agent_id, rec);
+        }
+    }
+
+    let host_only = kernel_downs
+        .get("child-host-only")
+        .expect("child-host-only kernel-down");
+    assert_eq!(host_only.state, AgentState::Down);
+    assert_eq!(host_only.last_event, EventKind::KernelDown);
+    assert_eq!(host_only.down_basis, Some(DownBasis::KernelWaitExactIdentity));
+
+    // Agent 2's live launcher survived -> transitions to Pending, NOT Down!
+    let with_launcher = kernel_downs
+        .get("child-with-launcher")
+        .expect("child-with-launcher kernel-down");
+    assert_eq!(with_launcher.state, AgentState::Pending);
+    assert_eq!(with_launcher.last_event, EventKind::KernelDown);
+    assert_eq!(
+        with_launcher.down_basis,
+        Some(DownBasis::KernelWaitExactIdentity)
+    );
+
+    // Verify secondary index `by_state` reflects kernel-down atomically.
+    let counts = reg.counts().await.expect("counts after kill");
+    assert_eq!(counts.down, 1);
+    assert_eq!(counts.pending, 1);
+    assert_eq!(counts.up, 0);
+
+    // Stale watcher callback for the exited child MUST NOT down a replacement generation!
+    reg.register_host(RegisterRequest::new("child-host-only", current_identity))
+        .await
+        .expect("supersede dead child with live current process");
+    let stale_res = reg
+        .publish_kernel_down(
+            "child-host-only",
+            child_identity,
+            DownBasis::KernelWaitExactIdentity,
+        )
+        .await
+        .expect("stale publish no-op");
+    assert!(stale_res.is_none());
+    let still_up = reg
+        .get("child-host-only")
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(still_up.record.state, AgentState::Up);
+    assert_eq!(still_up.record.generation, 2);
+
+    // Anti-PID-reuse creation_filetime mismatch publishes KernelCreationTimeMismatch immediately.
+    let wrong_created = ProcessIdentity::new(current_identity.pid, current_identity.creation_filetime.wrapping_add(1));
+    reg.register_host(RegisterRequest::new("pid-reuse-test", wrong_created))
+        .await
+        .expect("register synthetic mismatched identity");
+    watcher
+        .watch("pid-reuse-test", wrong_created)
+        .expect("watch mismatched identity");
+
+    let mut reuse_down = None;
+    for _ in 0..4 {
+        let ev = timeout(Duration::from_secs(3), sub.next_event())
+            .await
+            .expect("reuse push timeout")
+            .expect("ok")
+            .expect("event");
+        if ev.agent_id == "pid-reuse-test" {
+            if let Some(rec) = ev.record_hint {
+                if rec.last_event == EventKind::KernelDown {
+                    reuse_down = Some(rec);
+                    break;
+                }
+            }
+        }
+    }
+    let reuse_rec = reuse_down.expect("expected KernelCreationTimeMismatch down");
+    assert_eq!(reuse_rec.state, AgentState::Down);
+    assert_eq!(
+        reuse_rec.down_basis,
+        Some(DownBasis::KernelCreationTimeMismatch)
+    );
+
+    // Shutdown cleanly and verify zero leaked watcher handles.
+    let stats_before_shutdown = watcher.stats();
+    assert_eq!(stats_before_shutdown.watched_processes, 0);
+    assert!(stats_before_shutdown.closed_handles >= 1);
+    assert!(stats_before_shutdown.published_downs >= 3);
+    watcher.shutdown().await;
+
+    let handles_after = native_handle_count();
+    // Allow minor Tokio runtime / socket jitter, but no persistent handle leak.
+    assert!(
+        handles_after <= handles_baseline + 16,
+        "handle leak detected: baseline={handles_baseline}, after={handles_after}"
+    );
+}

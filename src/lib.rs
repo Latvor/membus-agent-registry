@@ -1,43 +1,43 @@
-//! Public crate facade for `membus-agent-registry`.
+//! Thin typed agent lifecycle registry and event-driven OS process watcher over `membus` v2.
 //!
-//! Internal layout separates core registry domain logic (`registry`), wire protocol
-//! codecs and constants (`protocol`), outbound `membus` KV persistence (`store`),
-//! the published Registry/1 client SDK (`client`), Windows named-pipe IPC
-//! (`transport`), and Windows OS process/kernel FFI (`platform`).
-//! Binary-only daemon CLI and listeners live under `src/daemon/` (loaded only by `main.rs`).
+//! # Architecture
+//! - [`AgentRegistryV2`]: Thin typed async client storing [`AgentRecord`] at `agent/<hex_id>`
+//!   via atomic `commit_indexed_tx` with `VersionGuard` CAS and declarative secondary indexes:
+//!   - `idx_ord("by_pid")`: `(pid_be, creation_be, id)` for O(log N) process lookups
+//!   - `idx_ord("by_state")`: `(state, id)` for O(log N) listings & counts
+//!   - `idx_ord("by_tag")`: `(tag_key, tag_value, id)` for O(log N) tag queries
+//! - [`AgentSnapshot`]: Server-pinned MVCC snapshot reads with zero client-side RAM cache.
+//! - [`AgentSubscription`]: Live push notifications via `SignalBroker::subscribe_each_change`
+//!   with explicit [`RegistryError::Gap`] snapshot resync.
+//! - Native `LeaseManager` fencing (`CF_LEASE` + `CF_KV` monotonic lease-generation fence,
+//!   token-free [`membus::LeaseInfo`] on inspect).
+//! - [`ProcessWatcher`]: Event-driven Win32 kernel process watcher (`OpenProcess` +
+//!   `GetProcessTimes` anti-PID-reuse + blocking `WaitForMultipleObjects` — zero polling,
+//!   zero leaked handles) publishing `kernel-down` via `commit_indexed_tx`.
 
-pub mod client;
-mod platform;
-mod protocol;
-mod registry;
-mod store;
-mod transport;
+pub mod platform;
+pub mod registry;
+pub mod types;
+pub mod watcher;
 
-pub use platform::native;
-pub use protocol::{frame, json, reply, sha256_hex, MAX_FRAME, MAX_TAGS};
-#[cfg(feature = "m3-test-hooks")]
-pub use registry::M3TestHook;
-pub use registry::{Registry, SubscriptionReply};
-pub use transport::pipe_io;
-
-/// Internal test-only seams used by offline integration tests under `tests/`.
-#[doc(hidden)]
-pub mod testing {
-    pub use crate::protocol::{
-        ERR_CAPACITY, ERR_INCOMPLETE, ERR_MALFORMED, ERR_NOT_REGISTERED, ERR_TOO_LARGE,
-        OP_BY_PROCESS, OP_COUNTS, OP_GET, OP_HEALTH, OP_HELLO, OP_LIST, OP_REGISTER,
-        OP_REGISTER_LAUNCHER, OP_SUBSCRIBE, OP_UNREGISTER, OP_UNSUBSCRIBE,
-    };
-    pub use crate::registry::default_registration_id;
-    pub use crate::registry::test_seams::{
-        pending_down_len, poll_once, retry_after_is_future, seed_cached_record, seed_cached_view,
-        seed_pending_down,
-    };
-    pub use crate::registry::views::{
-        build_summary_response, build_view_from_rows, filter_by_tag, paginate_and_frame,
-        parse_cursor, parse_limit, parse_query_key, subscription_token_epoch, M3Op, QueryFilter,
-        QueryKind, SubscriptionOwner, SubscriptionTable, View, ViewCache, ViewOp, MAX_PAGE_LIMIT,
-        RECORDS, SUBSCRIPTION_LIMIT, VIEW_LIMIT,
-    };
-    pub use crate::store::kv_code;
-}
+pub use membus::{Ack, Client, Endpoint, ExpectedVersion, LeaseGrant, LeaseInfo, SignalKind};
+pub use platform::{
+    current_process_identity, inspect_live_pid, native_handle_count, probe_process,
+    OpenProcessError, ProcessHandle, ProcessProbe,
+};
+pub use registry::{AgentRegistryV2, AgentSnapshot, AgentSubscription};
+pub use types::{
+    agent_key, build_index_mutations, decode_agent_id, encode_pid_prefix, encode_pid_sort_key,
+    encode_state_prefix, encode_state_sort_key, encode_tag_prefix, encode_tag_sort_key,
+    lease_fence_key, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
+    AgentSummary, DownBasis, EventKind, ProcessIdentity, RegisterRequest, RegistrationEntry,
+    RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
+    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
+    LEASE_FENCE_KEY_PREFIX, MAX_CODEC_ID_BYTES, MAX_ID_BYTES, MAX_PAGE_LIMIT,
+    MAX_REGISTRATIONS_PER_AGENT, MAX_REGISTRATION_ID_BYTES, MAX_SOCKET_BYTES, MAX_TAGS_BYTES,
+    MAX_TAG_INDEX_ENTRIES, PROTOCOL_VERSION,
+};
+pub use watcher::{
+    ProcessWatcher, WatcherConfig, WatcherStats, DEFAULT_MAX_AGENTS_PER_PROCESS,
+    DEFAULT_MAX_WATCHED_PROCESSES,
+};
