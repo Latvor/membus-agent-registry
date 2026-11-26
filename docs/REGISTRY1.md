@@ -184,7 +184,9 @@ owner's correction and discriminating control. Source and owned receiving
 do not establish installed/default adoption. Compatible store release, explicit
 SDK/adopter joins, capacity and caller enrollment/reconciliation remain required.
 
-Implementation references: [registry core and wire framing](../src/lib.rs),
-[committed-head queries and subscriptions](../src/m3.rs), and the
-[Rust client](../src/client.rs). These describe the built source; the operating
+Implementation references: [crate facade](../src/lib.rs),
+[registry core](../src/domain/mod.rs),
+[derived views and subscriptions](../src/domain/views.rs),
+[wire protocol](../src/protocol/mod.rs), and the
+[Rust client](../src/boundaries/client.rs). These describe the built source; the operating
 and adoption limits above remain separate.

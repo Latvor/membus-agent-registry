@@ -380,22 +380,3 @@ impl P<'_> {
         }
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn strict() {
-        for s in [
-            "01",
-            "[1,]",
-            "{\"a\":1,\"a\":2}",
-            "\"\\ud800\"",
-            "1e",
-            "true false",
-        ] {
-            assert!(parse(s).is_err(), "{s}")
-        }
-        let a = parse("{\"x\":\"\\ud83d\\ude00\",\"y\":[null,true,1.25]}").unwrap();
-        assert_eq!(parse(&a.encode()).unwrap(), a)
-    }
-}

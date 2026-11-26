@@ -1,7 +1,7 @@
 # Shared resident storage client
 
 The daemon's backend uses the supported resident client from membus at the exact
-published Git revision in Cargo.toml and Cargo.lock. `src/backend.rs` owns only
+published Git revision in Cargo.toml and Cargo.lock. `src/boundaries/backend.rs` owns only
 registry policy: a 512KiB negotiated KV reply/frame bound, caller-provided mutation
 IDs, UTC/monotonic deadline construction and OS conditional publication. It
 contains no KV frame encoder, response parser or native connection code.
@@ -32,7 +32,7 @@ uncertain exchange poisoned its connection, registry explicitly opens a fresh
 connection for that GET only. A new connection/epoch is never permission to
 replay the old mutation. Exact stored head bytes can establish the intended
 outcome; unavailable readback keeps uncertainty and evicts the cache as before.
-Registry's service-protocol client and `src/pipe_io.rs` remain necessary for
+Registry's service-protocol client and `src/boundaries/pipe_io.rs` remain necessary for
 registry/1 transport, separate from the deleted KV adapter.
 
 `tests/shared_backend.rs` runs a real Registry consumer against a fresh owned

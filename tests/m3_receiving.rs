@@ -22,7 +22,8 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[path = "../src/transport.rs"]
+#[allow(dead_code)]
+#[path = "../src/daemon/transport.rs"]
 mod transport;
 struct Owned(Child);
 impl Drop for Owned {

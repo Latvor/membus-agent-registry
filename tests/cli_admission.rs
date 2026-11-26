@@ -1,4 +1,4 @@
-#[path = "../src/cli.rs"]
+#[path = "../src/daemon/cli.rs"]
 mod cli;
 use cli::{Command, Transport};
 use membus_agent_registry::json::J;

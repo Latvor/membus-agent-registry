@@ -17,7 +17,7 @@ struct Overlapped {
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateEventW(attributes: Handle, manual: i32, initial: i32, name: *const u16) -> Handle;
-    fn CloseHandle(h: Handle) -> i32;
+    fn CloseHandle(h: H) -> i32;
     fn ReadFile(
         h: Handle,
         buffer: Handle,
@@ -38,6 +38,7 @@ extern "system" {
         -> i32;
     fn CancelIoEx(h: Handle, operation: *mut Overlapped) -> i32;
 }
+type H = Handle;
 const ERROR_IO_INCOMPLETE: i32 = 996;
 const ERROR_IO_PENDING: i32 = 997;
 const ERROR_OPERATION_ABORTED: i32 = 995;
@@ -230,6 +231,8 @@ impl Write for Pipe {
     }
 }
 
+// White-box Win32 FFI-mock unit tests for private `Completion` / `complete_pending`.
+// This is the sole home for overlapped cancel-drain tests (no overlapping suite under `tests/`).
 #[cfg(test)]
 mod cancel_drain_tests {
     use super::*;

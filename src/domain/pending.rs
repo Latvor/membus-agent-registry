@@ -1,7 +1,18 @@
 //! Exact in-memory publication attempts for already observed native deaths.
 //! Unknown sends are read-reconciled, never automatically replayed.
-use super::*;
+use super::{ident, key, membership_state, number, retire_watch_id, views, Registry, State};
+use crate::{
+    boundaries::backend::{self, kv_code},
+    protocol::{
+        json::{self, arr, st, J},
+        sha256_hex, ERR_CAPACITY, ERR_DEADLINE, ERR_INCOMPLETE, ERR_IO_FAILED_UNCERTAIN,
+        ERR_OP_ID_MISMATCH, ERR_RETRY_WINDOW_EXPIRED,
+    },
+};
+#[cfg(feature = "m3-test-hooks")]
+use crate::protocol::json::{num, obj};
 use membus::client::{Attempt, Error};
+use std::time::{Duration, Instant};
 
 pub(super) struct Publication {
     pub identity: (u32, u64),
@@ -270,8 +281,8 @@ impl Publication {
         };
         let record = json::parse_record(std::str::from_utf8(&value).map_err(|_| ERR_INCOMPLETE)?)
             .map_err(|_| ERR_INCOMPLETE)?;
-        m3::validate(&self.id, &record)?;
-        m3::representation(&self.id, &r.namespace, &record).map_err(|_| ERR_INCOMPLETE)?;
+        views::validate(&self.id, &record)?;
+        views::representation(&self.id, &r.namespace, &record).map_err(|_| ERR_INCOMPLETE)?;
         Self::cache_record(r, &self.id, version, &record);
         if value == self.bytes || !applies(&record, self.identity) {
             return Ok(Progress::Complete);
@@ -333,7 +344,7 @@ impl Registry {
             !s.records.contains_key(id)
         };
         if missing {
-            let (_, entry) = m3::fetch_head_entry(
+            let (_, entry) = views::fetch_head_entry(
                 &self.kv_pipe,
                 &self.namespace,
                 id,

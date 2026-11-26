@@ -1,8 +1,8 @@
 //! Reusable std-only Rust registry/1 client. One caller owns its connection.
-use crate::{
+use super::pipe_io::Pipe;
+use crate::protocol::{
     frame,
-    json::{obj, st, J},
-    pipe_io::Pipe,
+    json::{self, obj, st, J},
     MAX_FRAME,
 };
 use std::{
@@ -15,6 +15,8 @@ trait Connection: Read + Write {
     fn timeout(&mut self, ms: u32) -> io::Result<()>;
 }
 
+// White-box mock-transport unit tests for private `Connection` / `Bounded` / poison state.
+// This is the sole home for client framing tests (no overlapping suite under `tests/`).
 #[cfg(test)]
 mod framing_tests {
     use super::*;
@@ -202,13 +204,13 @@ mod framing_tests {
         let req = obj(vec![
             ("op", st("get")),
             ("id", st("agent-1")),
-            ("deadline_ms", crate::json::num(40000)),
+            ("deadline_ms", json::num(40000)),
         ]);
         let until = Instant::now() + Duration::from_millis(500);
         assert!(c.exchange_before(5, &req, until).is_ok());
         let wire = sent.borrow();
         let payload = std::str::from_utf8(&wire[17..]).unwrap();
-        let decoded = crate::json::parse_response(payload).unwrap();
+        let decoded = json::parse_response(payload).unwrap();
         assert_eq!(decoded.get("deadline_ms").n(), Some(40000));
     }
     #[test]
@@ -474,7 +476,7 @@ impl Client {
         if opcode != 1 && request.get("deadline_ms").is_null() {
             request.put(
                 "deadline_ms",
-                crate::json::num(
+                json::num(
                     until
                         .saturating_duration_since(Instant::now())
                         .as_millis()
@@ -507,7 +509,7 @@ impl Client {
             return Err(io::Error::other("association"));
         }
         let code = u16::from_le_bytes(body[13..15].try_into().unwrap());
-        let value = crate::json::parse_response(
+        let value = json::parse_response(
             std::str::from_utf8(&body[15..]).map_err(io::Error::other)?,
         )
         .map_err(io::Error::other)?;

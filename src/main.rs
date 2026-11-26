@@ -1,7 +1,8 @@
+mod daemon;
+
+use daemon::{cli, transport};
 use membus_agent_registry::{frame, native, Registry};
 use std::{env, io};
-mod cli;
-mod transport;
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().collect();

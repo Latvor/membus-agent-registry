@@ -1,5 +1,8 @@
 //! Registry storage policy above the shared resident KV1 client.
 //! IDs, UTC budgets and OS conditional publication remain owned by registry.
+use crate::protocol::{
+    ERR_IO_FAILED_UNCERTAIN, ERR_PENDING_TIMEOUT_UNCERTAIN, ERR_UNAVAILABLE,
+};
 use membus::{
     client::{Ack, Attempt, Client, Deadline, Error, MutationRequest, Options},
     pipe_io::Pipe,
@@ -8,12 +11,31 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+
+/// Map shared membus client errors into Registry/1 wire refusal codes.
+pub fn kv_code(e: Error) -> u16 {
+    match e {
+        Error::Refused(r) => r.code,
+        Error::Uncertain { cause, .. } => match *cause {
+            Error::Refused(r) => r.code,
+            Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                ERR_PENDING_TIMEOUT_UNCERTAIN
+            }
+            _ => ERR_IO_FAILED_UNCERTAIN,
+        },
+        Error::Transport(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            ERR_PENDING_TIMEOUT_UNCERTAIN
+        }
+        _ => ERR_UNAVAILABLE,
+    }
+}
+
 pub struct Kv {
     client: Client<Pipe>,
 }
 // Unified KV1 transport frame offer across point reads, conditional mutations,
 // and 1 MiB M3 prefix scan pages. Registry/1 ingress and record admission
-// bounds remain enforced independently by MAX_FRAME and m3::representation.
+// bounds remain enforced independently by MAX_FRAME and domain::views::representation.
 const KV_FRAME: usize = membus::MAX_FRAME;
 fn deadline(timeout: u32) -> Deadline {
     Deadline {
