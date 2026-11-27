@@ -58,3 +58,15 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 ```
+
+## Semantic Quality Controls
+
+This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/nestharus/semantic-profiler) via `semantic-profile.json` and `semantic-baseline.json`.
+
+To verify all declared architectural budgets and compare against the committed baseline:
+
+```sh
+semantic-profiler check . --require-profile --base semantic-baseline.json
+```
+
+CI (`.github/workflows/ci.yml`) enforces `[lints]` via `cargo clippy --locked --all-targets -- -D warnings`, runs `cargo test --locked`, enforces the zero-SQLite dependency policy, and validates `semantic-profile.json` and `semantic-baseline.json` invariants on every push and pull request.

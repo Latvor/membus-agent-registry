@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "domain_vocabulary": [
+    "agent_registry",
+    "process_watcher",
+    "kernel_down",
+    "lease_fencing",
+    "snapshot",
+    "subscription",
+    "secondary_index",
+    "membus"
+  ],
+  "cohesive_data_globs": [],
+  "flat_dispatcher_globs": [],
+  "test_globs": [
+    "tests/**"
+  ],
+  "ignore_globs": [],
+  "layers": [
+    {
+      "name": "cli",
+      "globs": ["src/main.rs"]
+    },
+    {
+      "name": "facade",
+      "globs": ["src/lib.rs"]
+    },
+    {
+      "name": "watcher",
+      "globs": ["src/watcher.rs"]
+    },
+    {
+      "name": "registry",
+      "globs": ["src/registry.rs"]
+    },
+    {
+      "name": "platform",
+      "globs": ["src/platform.rs"]
+    },
+    {
+      "name": "types",
+      "globs": ["src/types.rs"]
+    }
+  ],
+  "allowed_edges": [
+    { "from": "cli", "to": "facade" },
+    { "from": "cli", "to": "watcher" },
+    { "from": "cli", "to": "registry" },
+    { "from": "cli", "to": "platform" },
+    { "from": "cli", "to": "types" },
+    { "from": "facade", "to": "watcher" },
+    { "from": "facade", "to": "registry" },
+    { "from": "facade", "to": "platform" },
+    { "from": "facade", "to": "types" },
+    { "from": "watcher", "to": "registry" },
+    { "from": "watcher", "to": "platform" },
+    { "from": "watcher", "to": "types" },
+    { "from": "registry", "to": "platform" },
+    { "from": "registry", "to": "types" },
+    { "from": "platform", "to": "types" }
+  ],
+  "forbidden_bypasses": [
+    { "from": "types", "to": "cli" },
+    { "from": "types", "to": "facade" },
+    { "from": "types", "to": "watcher" },
+    { "from": "types", "to": "registry" },
+    { "from": "types", "to": "platform" },
+    { "from": "platform", "to": "cli" },
+    { "from": "platform", "to": "facade" },
+    { "from": "platform", "to": "watcher" },
+    { "from": "platform", "to": "registry" },
+    { "from": "registry", "to": "cli" },
+    { "from": "registry", "to": "facade" },
+    { "from": "registry", "to": "watcher" },
+    { "from": "watcher", "to": "cli" },
+    { "from": "watcher", "to": "facade" },
+    { "from": "facade", "to": "cli" }
+  ],
+  "budgets": {
+    "max_hotspot_score": 180.0,
+    "max_prod_fn_loc": 215,
+    "max_blanket_suppressions": 0,
+    "max_scc_count": 0,
+    "max_bypass_count": 1,
+    "max_smeared_write_count": 0,
+    "max_phantom_coupling_count": 1
+  }
+}
