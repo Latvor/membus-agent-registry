@@ -1605,6 +1605,7 @@ dependencies = [
 name = "membus-agent-registry"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "membus",
  "serde",
  "serde_json",

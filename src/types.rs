@@ -10,6 +10,189 @@ use thiserror::Error;
 /// Protocol version recorded in persisted [`AgentRecord`] values.
 pub const PROTOCOL_VERSION: &str = "membus.agent-registry/2";
 
+/// Version of the fail-closed headless eligibility policy enforced on [`AgentRecord`].
+pub const HEADLESS_POLICY_VERSION: u32 = 1;
+
+/// Maximum UTF-8 byte length of a canonical harness identifier.
+pub const MAX_HARNESS_BYTES: usize = 128;
+
+const fn default_headless_policy_version() -> u32 {
+    HEADLESS_POLICY_VERSION
+}
+
+/// Tag keys inspected (case-insensitively) when enforcing fail-closed headless prohibition.
+const HARNESS_POLICY_TAG_KEYS: [&str; 11] = [
+    "harness",
+    "canonical_harness",
+    "backend",
+    "provider",
+    "runtime",
+    "agent_family",
+    "cli",
+    "model",
+    "agent",
+    "wrapper",
+    "command",
+];
+
+/// Versioned result of evaluating fail-closed headless eligibility for an agent record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadlessPolicy {
+    pub policy_version: u32,
+    pub headless_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_reason: Option<String>,
+}
+
+/// Canonicalize a raw harness / CLI / backend string for policy evaluation.
+///
+/// Strips directory prefixes (`/` and `\`), trims whitespace, lowercases ASCII,
+/// removes common executable suffixes (`.exe`, `.cmd`, `.bat`, `.ps1`, `.sh`),
+/// and normalizes `_` and whitespace to `-`.
+pub fn canonicalize_harness(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    let stripped = [".exe", ".cmd", ".bat", ".ps1", ".sh"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext))
+        .unwrap_or(&base);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_dash = false;
+    for ch in stripped.chars() {
+        let mapped = if ch == '_' || ch.is_whitespace() {
+            '-'
+        } else {
+            ch
+        };
+        if mapped == '-' {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    // Preserve prohibition signal if a parent path component named a prohibited harness
+    // (e.g., `/opt/geminicli/run.sh` -> never erase into benign `"run"`).
+    if is_headless_prohibited_harness(raw) && !is_headless_prohibited_harness(&out) {
+        let full_compact: String = raw
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if full_compact.contains("antigravity") {
+            return "antigravity".to_owned();
+        }
+        if full_compact.contains("gemini") {
+            return "gemini".to_owned();
+        }
+        return "agy".to_owned();
+    }
+    out
+}
+
+/// Returns `true` when `raw` names a harness/provider prohibited from headless execution.
+pub fn is_headless_prohibited_harness(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let full_compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if full_compact.contains("gemini") || full_compact.contains("antigravity") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| seg == "agy" || seg.contains("gemini") || seg.contains("antigravity"))
+}
+
+/// Evaluate the versioned fail-closed [`HeadlessPolicy`] across harness, codec, and tags.
+///
+/// Any prohibited harness token in `canonical_harness`, `codec_id`, or harness-related
+/// tag values (matched case-insensitively) unconditionally forces `headless_capable = false`.
+pub fn evaluate_headless_policy(
+    requested_headless: bool,
+    canonical_harness: Option<&str>,
+    codec_id: Option<&str>,
+    tags: &BTreeMap<String, serde_json::Value>,
+) -> HeadlessPolicy {
+    if let Some(h) = canonical_harness {
+        if is_headless_prohibited_harness(h) {
+            return HeadlessPolicy {
+                policy_version: HEADLESS_POLICY_VERSION,
+                headless_capable: false,
+                denied_reason: Some(format!("headless_prohibited_harness:{h}")),
+            };
+        }
+    }
+    if let Some(c) = codec_id {
+        if is_headless_prohibited_harness(c) {
+            return HeadlessPolicy {
+                policy_version: HEADLESS_POLICY_VERSION,
+                headless_capable: false,
+                denied_reason: Some(format!("headless_prohibited_codec:{c}")),
+            };
+        }
+    }
+    for (k, val) in tags {
+        let low_k = k.to_ascii_lowercase();
+        if HARNESS_POLICY_TAG_KEYS.contains(&low_k.as_str()) {
+            let s = canonical_tag_value(val);
+            if is_headless_prohibited_harness(&s) {
+                return HeadlessPolicy {
+                    policy_version: HEADLESS_POLICY_VERSION,
+                    headless_capable: false,
+                    denied_reason: Some(format!("headless_prohibited_tag:{k}={s}")),
+                };
+            }
+        }
+    }
+    HeadlessPolicy {
+        policy_version: HEADLESS_POLICY_VERSION,
+        headless_capable: requested_headless,
+        denied_reason: None,
+    }
+}
+
+/// Evaluate [`HeadlessPolicy`] across top-level fields AND every active registration entry,
+/// preventing multi-registration shadowing of a prohibited harness or codec.
+pub fn evaluate_record_headless_policy(
+    requested_headless: bool,
+    canonical_harness: Option<&str>,
+    codec_id: Option<&str>,
+    tags: &BTreeMap<String, serde_json::Value>,
+    registrations: &[RegistrationEntry],
+) -> HeadlessPolicy {
+    let top = evaluate_headless_policy(requested_headless, canonical_harness, codec_id, tags);
+    if top.denied_reason.is_some() {
+        return top;
+    }
+    for entry in registrations.iter().filter(|r| r.state == AgentState::Up) {
+        let entry_policy = evaluate_headless_policy(
+            requested_headless,
+            None,
+            entry.codec_id.as_deref(),
+            &entry.tags,
+        );
+        if entry_policy.denied_reason.is_some() {
+            return entry_policy;
+        }
+    }
+    top
+}
+
 /// Default membus namespace used by [`crate::AgentRegistryV2`].
 pub const DEFAULT_NAMESPACE: &str = "agent-registry";
 
@@ -267,6 +450,14 @@ pub struct AgentRecord {
     pub lease_resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_harness: Option<String>,
+    #[serde(default)]
+    pub headless_capable: bool,
+    #[serde(default = "default_headless_policy_version")]
+    pub headless_policy_version: u32,
 }
 
 impl AgentRecord {
@@ -320,6 +511,23 @@ impl AgentRecord {
                 "invalid registration entry count".to_owned(),
             ));
         }
+        if self.headless_capable {
+            let policy = evaluate_record_headless_policy(
+                true,
+                self.canonical_harness.as_deref(),
+                self.codec_id.as_deref(),
+                &self.tags,
+                &self.registrations,
+            );
+            if !policy.headless_capable {
+                return Err(RegistryError::Corrupt(format!(
+                    "agent record violates fail-closed headless policy: {}",
+                    policy
+                        .denied_reason
+                        .unwrap_or_else(|| "headless_prohibited".to_owned())
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -334,6 +542,10 @@ impl AgentRecord {
             socket: self.socket.clone(),
             lease_resource: self.lease_resource.clone(),
             lease_generation: self.lease_generation,
+            logical_id: self.logical_id.clone(),
+            canonical_harness: self.canonical_harness.clone(),
+            headless_capable: self.headless_capable,
+            headless_policy_version: self.headless_policy_version,
         }
     }
 }
@@ -352,6 +564,14 @@ pub struct AgentSummary {
     pub lease_resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_harness: Option<String>,
+    #[serde(default)]
+    pub headless_capable: bool,
+    #[serde(default = "default_headless_policy_version")]
+    pub headless_policy_version: u32,
 }
 
 /// An [`AgentRecord`] paired with its underlying membus v2 `CF_KV` version.
@@ -389,6 +609,12 @@ pub struct RegisterRequest {
     pub socket: Option<String>,
     pub codec_id: Option<String>,
     pub tags: BTreeMap<String, serde_json::Value>,
+    /// Optional logical agent identity decoupled from transport/process incarnation.
+    pub logical_id: Option<String>,
+    /// Optional raw or canonical harness name (normalized and checked against headless policy).
+    pub canonical_harness: Option<String>,
+    /// Explicit opt-in for headless execution eligibility (defaults to `false`; prohibited harnesses always fail closed).
+    pub headless_capable: bool,
     /// Optional optimistic CAS precondition on the agent's `CF_KV` version.
     pub expected_kv_version: Option<u64>,
     /// Optional domain revision precondition.
@@ -404,6 +630,9 @@ impl RegisterRequest {
             socket: None,
             codec_id: None,
             tags: BTreeMap::new(),
+            logical_id: None,
+            canonical_harness: None,
+            headless_capable: false,
             expected_kv_version: None,
             expected_revision: None,
         }
@@ -488,6 +717,29 @@ pub fn validate_optional_fields(
         if c.is_empty() || c.len() > MAX_CODEC_ID_BYTES || c.as_bytes().contains(&0) {
             return Err(RegistryError::InvalidArgument(format!(
                 "codec_id must be 1..={MAX_CODEC_ID_BYTES} UTF-8 bytes without NUL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate optional `logical_id` and `canonical_harness` fields.
+pub fn validate_identity_policy_fields(
+    logical_id: Option<&str>,
+    canonical_harness: Option<&str>,
+) -> Result<(), RegistryError> {
+    if let Some(lid) = logical_id {
+        if lid.is_empty() || lid.len() > MAX_ID_BYTES || lid.as_bytes().contains(&0) {
+            return Err(RegistryError::InvalidArgument(format!(
+                "logical_id must be 1..={MAX_ID_BYTES} UTF-8 bytes without NUL"
+            )));
+        }
+    }
+    if let Some(h) = canonical_harness {
+        let canon = canonicalize_harness(h);
+        if canon.is_empty() || canon.len() > MAX_HARNESS_BYTES || h.as_bytes().contains(&0) {
+            return Err(RegistryError::InvalidArgument(format!(
+                "canonical_harness must canonicalize to 1..={MAX_HARNESS_BYTES} UTF-8 bytes without NUL"
             )));
         }
     }

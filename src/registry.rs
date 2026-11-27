@@ -19,13 +19,15 @@ use membus::{
 
 use crate::platform::{probe_process, ProcessProbe};
 use crate::types::{
-    agent_key, build_index_mutations, decode_agent_id, encode_pid_prefix, encode_state_prefix,
-    encode_tag_prefix, lease_fence_key, validate_id, validate_optional_fields,
-    validate_registration_id, validate_tags, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord,
-    AgentState, DownBasis, EventKind, ProcessIdentity, RegisterRequest, RegistrationEntry,
+    agent_key, build_index_mutations, canonicalize_harness, decode_agent_id, encode_pid_prefix,
+    encode_state_prefix, encode_tag_prefix, evaluate_headless_policy,
+    evaluate_record_headless_policy, is_headless_prohibited_harness, lease_fence_key, validate_id,
+    validate_identity_policy_fields, validate_optional_fields, validate_registration_id,
+    validate_tags, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState, DownBasis,
+    EventKind, HeadlessPolicy, ProcessIdentity, RegisterRequest, RegistrationEntry,
     RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
-    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
-    MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, PROTOCOL_VERSION,
+    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, HEADLESS_POLICY_VERSION, IDX_BY_PID,
+    IDX_BY_STATE, IDX_BY_TAG, MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, PROTOCOL_VERSION,
 };
 
 const MAX_KERNEL_DOWN_RETRIES: usize = 8;
@@ -128,10 +130,7 @@ impl AgentRegistryV2 {
         kind: RegistrationKind,
         fence: Option<&LeaseGrant>,
     ) -> Result<VersionedAgent, RegistryError> {
-        validate_id(&req.id)?;
-        req.process.validate()?;
-        validate_optional_fields(req.socket.as_deref(), req.codec_id.as_deref())?;
-        validate_tags(&req.tags)?;
+        let normalized_harness = validate_register_request(&req)?;
 
         let reg_id = req
             .registration_id
@@ -141,36 +140,7 @@ impl AgentRegistryV2 {
 
         let key = agent_key(&req.id)?;
         let existing = self.get(&req.id).await?;
-
-        // Bind lease resource strictly to the agent and reject unfenced overwrites on fenced agents.
-        if let Some(prev) = &existing {
-            if let Some(bound_resource) = &prev.record.lease_resource {
-                match fence {
-                    None => {
-                        return Err(RegistryError::Conflict(format!(
-                            "agent '{}' is lease-fenced by '{bound_resource}'; fenced mutation required",
-                            req.id
-                        )));
-                    }
-                    Some(grant) => {
-                        if grant.resource != *bound_resource {
-                            return Err(RegistryError::Conflict(format!(
-                                "lease resource mismatch for agent '{}': expected '{bound_resource}', got '{}'",
-                                req.id, grant.resource
-                            )));
-                        }
-                        if let Some(prev_gen) = prev.record.lease_generation {
-                            if grant.generation < prev_gen {
-                                return Err(RegistryError::Conflict(format!(
-                                    "stale lease generation {} < agent fence {prev_gen}",
-                                    grant.generation
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        validate_register_preconditions(&req, existing.as_ref(), fence)?;
 
         // If fenced, validate active lease first and read current CF_KV monotonic fence.
         let fence_check = if let Some(grant) = fence {
@@ -178,23 +148,6 @@ impl AgentRegistryV2 {
         } else {
             None
         };
-
-        if let Some(expected_kv) = req.expected_kv_version {
-            let actual_kv = existing.as_ref().map_or(0, |v| v.kv_version);
-            if actual_kv != expected_kv {
-                return Err(RegistryError::Conflict(format!(
-                    "expected kv_version {expected_kv}, actual {actual_kv}"
-                )));
-            }
-        }
-        if let Some(expected_rev) = req.expected_revision {
-            let actual_rev = existing.as_ref().map_or(0, |v| v.record.revision);
-            if actual_rev != expected_rev {
-                return Err(RegistryError::Conflict(format!(
-                    "expected revision {expected_rev}, actual {actual_rev}"
-                )));
-            }
-        }
 
         let (expected_version, mut record) = match existing {
             Some(v) => (ExpectedVersion::Version(v.kv_version), v.record),
@@ -215,43 +168,17 @@ impl AgentRegistryV2 {
                     down_basis: None,
                     lease_resource: fence.map(|g| g.resource.clone()),
                     lease_generation: fence.map(|g| g.generation),
+                    logical_id: req.logical_id.clone(),
+                    canonical_harness: normalized_harness.clone(),
+                    headless_capable: false,
+                    headless_policy_version: HEADLESS_POLICY_VERSION,
                 },
             ),
         };
 
         // Check if superseding a different host process identity.
         if kind == RegistrationKind::Host {
-            let former_hosts: BTreeSet<ProcessIdentity> = record
-                .registrations
-                .iter()
-                .filter(|r| r.kind == RegistrationKind::Host && r.process != req.process)
-                .map(|r| r.process)
-                .collect();
-
-            if !former_hosts.is_empty() {
-                // Only permit host supersession when all former host registrations are
-                // already Down or proven dead by the OS kernel.
-                for former in &former_hosts {
-                    let any_recorded_up = record.registrations.iter().any(|r| {
-                        r.kind == RegistrationKind::Host
-                            && r.process == *former
-                            && r.state == AgentState::Up
-                    });
-                    if any_recorded_up && !matches!(probe_process(*former), ProcessProbe::Down(_)) {
-                        return Err(RegistryError::Conflict(
-                            "live_or_unknown_host_conflict".to_owned(),
-                        ));
-                    }
-                }
-                record.generation = record
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| RegistryError::Capacity("generation overflow".to_owned()))?;
-                // Retain live launchers across host generation rollover.
-                record
-                    .registrations
-                    .retain(|r| r.kind == RegistrationKind::Launcher && r.state == AgentState::Up);
-            }
+            apply_host_supersession(&mut record, req.process)?;
         }
 
         let new_entry = RegistrationEntry {
@@ -265,6 +192,15 @@ impl AgentRegistryV2 {
             down_basis: None,
         };
 
+        let (next_logical_id, next_harness, final_policy) = resolve_register_policy(
+            &record,
+            &req,
+            kind,
+            reg_id,
+            &new_entry,
+            normalized_harness,
+        )?;
+
         if let Some(pos) = record
             .registrations
             .iter()
@@ -273,6 +209,10 @@ impl AgentRegistryV2 {
             if record.registrations[pos] == new_entry
                 && fence.map(|g| g.generation) == record.lease_generation
                 && fence.map(|g| g.resource.as_str()) == record.lease_resource.as_deref()
+                && next_logical_id == record.logical_id
+                && next_harness == record.canonical_harness
+                && final_policy.headless_capable == record.headless_capable
+                && final_policy.policy_version == record.headless_policy_version
             {
                 // Exact idempotent registration: no write needed if already persisted.
                 if let ExpectedVersion::Version(ver) = expected_version {
@@ -310,6 +250,10 @@ impl AgentRegistryV2 {
 
         record.state = AgentRecord::compute_state(&record.registrations);
         record.tags = AgentRecord::merged_tags(&record.registrations);
+        record.logical_id = next_logical_id;
+        record.canonical_harness = next_harness;
+        record.headless_capable = final_policy.headless_capable;
+        record.headless_policy_version = final_policy.policy_version;
         record.down_basis = None;
         record.last_event = match kind {
             RegistrationKind::Host => EventKind::AgentUp,
@@ -1165,4 +1109,193 @@ fn decode_stored_agent(
         .map_err(|e| RegistryError::Corrupt(format!("agent record json decode: {e}")))?;
     record.validate(expected_id)?;
     Ok(VersionedAgent { kv_version, record })
+}
+
+fn validate_register_request(req: &RegisterRequest) -> Result<Option<String>, RegistryError> {
+    validate_id(&req.id)?;
+    req.process.validate()?;
+    validate_optional_fields(req.socket.as_deref(), req.codec_id.as_deref())?;
+    validate_identity_policy_fields(
+        req.logical_id.as_deref(),
+        req.canonical_harness.as_deref(),
+    )?;
+    validate_tags(&req.tags)?;
+    let normalized_harness = req
+        .canonical_harness
+        .as_deref()
+        .map(canonicalize_harness);
+    let req_policy = evaluate_headless_policy(
+        req.headless_capable,
+        normalized_harness.as_deref(),
+        req.codec_id.as_deref(),
+        &req.tags,
+    );
+    if req.headless_capable && !req_policy.headless_capable {
+        return Err(RegistryError::InvalidArgument(format!(
+            "headless execution is prohibited: {}",
+            req_policy
+                .denied_reason
+                .unwrap_or_else(|| "headless_prohibited_harness".to_owned())
+        )));
+    }
+    Ok(normalized_harness)
+}
+
+fn validate_register_preconditions(
+    req: &RegisterRequest,
+    existing: Option<&VersionedAgent>,
+    fence: Option<&LeaseGrant>,
+) -> Result<(), RegistryError> {
+    if let Some(prev) = existing {
+        if let Some(bound_resource) = &prev.record.lease_resource {
+            match fence {
+                None => {
+                    return Err(RegistryError::Conflict(format!(
+                        "agent '{}' is lease-fenced by '{bound_resource}'; fenced mutation required",
+                        req.id
+                    )));
+                }
+                Some(grant) => {
+                    if grant.resource != *bound_resource {
+                        return Err(RegistryError::Conflict(format!(
+                            "lease resource mismatch for agent '{}': expected '{bound_resource}', got '{}'",
+                            req.id, grant.resource
+                        )));
+                    }
+                    if let Some(prev_gen) = prev.record.lease_generation {
+                        if grant.generation < prev_gen {
+                            return Err(RegistryError::Conflict(format!(
+                                "stale lease generation {} < agent fence {prev_gen}",
+                                grant.generation
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(expected_kv) = req.expected_kv_version {
+        let actual_kv = existing.map_or(0, |v| v.kv_version);
+        if actual_kv != expected_kv {
+            return Err(RegistryError::Conflict(format!(
+                "expected kv_version {expected_kv}, actual {actual_kv}"
+            )));
+        }
+    }
+    if let Some(expected_rev) = req.expected_revision {
+        let actual_rev = existing.map_or(0, |v| v.record.revision);
+        if actual_rev != expected_rev {
+            return Err(RegistryError::Conflict(format!(
+                "expected revision {expected_rev}, actual {actual_rev}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_host_supersession(
+    record: &mut AgentRecord,
+    new_process: ProcessIdentity,
+) -> Result<(), RegistryError> {
+    let former_hosts: BTreeSet<ProcessIdentity> = record
+        .registrations
+        .iter()
+        .filter(|r| r.kind == RegistrationKind::Host && r.process != new_process)
+        .map(|r| r.process)
+        .collect();
+    if former_hosts.is_empty() {
+        return Ok(());
+    }
+    for former in &former_hosts {
+        let any_recorded_up = record.registrations.iter().any(|r| {
+            r.kind == RegistrationKind::Host && r.process == *former && r.state == AgentState::Up
+        });
+        if any_recorded_up && !matches!(probe_process(*former), ProcessProbe::Down(_)) {
+            return Err(RegistryError::Conflict(
+                "live_or_unknown_host_conflict".to_owned(),
+            ));
+        }
+    }
+    record.generation = record
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| RegistryError::Capacity("generation overflow".to_owned()))?;
+    record
+        .registrations
+        .retain(|r| r.kind == RegistrationKind::Launcher && r.state == AgentState::Up);
+    Ok(())
+}
+
+fn resolve_register_policy(
+    record: &AgentRecord,
+    req: &RegisterRequest,
+    kind: RegistrationKind,
+    reg_id: &str,
+    new_entry: &RegistrationEntry,
+    normalized_harness: Option<String>,
+) -> Result<(Option<String>, Option<String>, HeadlessPolicy), RegistryError> {
+    let existing_has_up = record.registrations.iter().any(|r| r.state == AgentState::Up);
+    if existing_has_up
+        && record
+            .canonical_harness
+            .as_deref()
+            .is_some_and(is_headless_prohibited_harness)
+    {
+        if req.headless_capable {
+            return Err(RegistryError::InvalidArgument(
+                "headless execution is prohibited: existing active prohibited harness cannot be elevated"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref incoming) = normalized_harness {
+            if !is_headless_prohibited_harness(incoming) {
+                return Err(RegistryError::InvalidArgument(format!(
+                    "cannot overwrite active prohibited canonical_harness with '{incoming}'"
+                )));
+            }
+        }
+    }
+
+    let next_logical_id = req.logical_id.clone().or_else(|| record.logical_id.clone());
+    let next_harness = normalized_harness.or_else(|| record.canonical_harness.clone());
+
+    let mut preview_regs = record.registrations.clone();
+    if let Some(pos) = preview_regs
+        .iter()
+        .position(|r| r.registration_id == reg_id)
+    {
+        preview_regs[pos] = new_entry.clone();
+    } else {
+        preview_regs.push(new_entry.clone());
+    }
+    let has_live_host_after = preview_regs
+        .iter()
+        .any(|r| r.kind == RegistrationKind::Host && r.state == AgentState::Up);
+    let next_codec_preview = if kind == RegistrationKind::Host || !has_live_host_after {
+        if record.process != req.process || req.codec_id.is_some() {
+            req.codec_id.as_deref()
+        } else {
+            record.codec_id.as_deref()
+        }
+    } else {
+        record.codec_id.as_deref()
+    };
+
+    let merged_tags_preview = AgentRecord::merged_tags(&preview_regs);
+    let final_policy = evaluate_record_headless_policy(
+        req.headless_capable,
+        next_harness.as_deref(),
+        next_codec_preview,
+        &merged_tags_preview,
+        &preview_regs,
+    );
+    if req.headless_capable && !final_policy.headless_capable {
+        return Err(RegistryError::InvalidArgument(format!(
+            "headless execution is prohibited: {}",
+            final_policy
+                .denied_reason
+                .unwrap_or_else(|| "headless_prohibited_harness".to_owned())
+        )));
+    }
+    Ok((next_logical_id, next_harness, final_policy))
 }

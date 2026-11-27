@@ -22,20 +22,23 @@ pub mod watcher;
 
 pub use membus::{Ack, Client, Endpoint, ExpectedVersion, LeaseGrant, LeaseInfo, SignalKind};
 pub use platform::{
-    current_process_identity, inspect_live_pid, native_handle_count, probe_process,
-    OpenProcessError, ProcessHandle, ProcessProbe,
+    current_process_identity, enable_child_subreaper, inspect_live_pid, is_zombie_or_dead_state,
+    native_handle_count, parse_proc_stat_fields, probe_process, OpenProcessError, ProcessHandle,
+    ProcessProbe,
 };
 pub use registry::{AgentRegistryV2, AgentSnapshot, AgentSubscription};
 pub use types::{
-    agent_key, build_index_mutations, decode_agent_id, encode_pid_prefix, encode_pid_sort_key,
-    encode_state_prefix, encode_state_sort_key, encode_tag_prefix, encode_tag_sort_key,
-    lease_fence_key, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
-    AgentSummary, DownBasis, EventKind, ProcessIdentity, RegisterRequest, RegistrationEntry,
+    agent_key, build_index_mutations, canonicalize_harness, decode_agent_id, encode_pid_prefix,
+    encode_pid_sort_key, encode_state_prefix, encode_state_sort_key, encode_tag_prefix,
+    encode_tag_sort_key, evaluate_headless_policy, evaluate_record_headless_policy,
+    is_headless_prohibited_harness, lease_fence_key,
+    AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState, AgentSummary, DownBasis,
+    EventKind, HeadlessPolicy, ProcessIdentity, RegisterRequest, RegistrationEntry,
     RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
-    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
-    LEASE_FENCE_KEY_PREFIX, MAX_CODEC_ID_BYTES, MAX_ID_BYTES, MAX_PAGE_LIMIT,
-    MAX_REGISTRATIONS_PER_AGENT, MAX_REGISTRATION_ID_BYTES, MAX_SOCKET_BYTES, MAX_TAGS_BYTES,
-    MAX_TAG_INDEX_ENTRIES, PROTOCOL_VERSION,
+    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, HEADLESS_POLICY_VERSION, IDX_BY_PID,
+    IDX_BY_STATE, IDX_BY_TAG, LEASE_FENCE_KEY_PREFIX, MAX_CODEC_ID_BYTES, MAX_HARNESS_BYTES,
+    MAX_ID_BYTES, MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, MAX_REGISTRATION_ID_BYTES,
+    MAX_SOCKET_BYTES, MAX_TAGS_BYTES, MAX_TAG_INDEX_ENTRIES, PROTOCOL_VERSION,
 };
 pub use watcher::{
     ProcessWatcher, WatcherConfig, WatcherStats, DEFAULT_MAX_AGENTS_PER_PROCESS,

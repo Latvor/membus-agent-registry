@@ -839,3 +839,157 @@ async fn real_child_process_watcher_publishes_kernel_down_with_zero_handle_leak(
         "handle leak detected: baseline={handles_baseline}, after={handles_after}"
     );
 }
+
+#[tokio::test]
+async fn fail_closed_headless_policy_and_backward_compatible_record_schema() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let proc_id = ProcessIdentity::new(9001, 9_001_000);
+
+    // 1. Default registration is fail-closed (`headless_capable == false`).
+    let mut default_req = RegisterRequest::new("agent-default", proc_id);
+    default_req.logical_id = Some("logical/default".to_owned());
+    default_req.canonical_harness = Some("tools\\Codex.EXE".to_owned());
+    let default_v = reg
+        .register_host(default_req)
+        .await
+        .expect("default registration succeeds");
+    assert_eq!(default_v.record.logical_id.as_deref(), Some("logical/default"));
+    assert_eq!(default_v.record.canonical_harness.as_deref(), Some("codex"));
+    assert!(!default_v.record.headless_capable);
+    assert_eq!(
+        default_v.record.headless_policy_version,
+        membus_agent_registry::HEADLESS_POLICY_VERSION
+    );
+
+    // 2. Explicitly opting an eligible harness (codex) into headless execution succeeds.
+    let mut codex_headless = RegisterRequest::new("agent-codex-headless", proc_id);
+    codex_headless.canonical_harness = Some("codex".to_owned());
+    codex_headless.headless_capable = true;
+    let codex_v = reg
+        .register_host(codex_headless)
+        .await
+        .expect("codex headless registration succeeds");
+    assert!(codex_v.record.headless_capable);
+
+    // 3. Prohibited harnesses (gemini / antigravity / agy) can register inbound-only
+    //    with `headless_capable: false`, but MUST fail closed if `headless_capable: true`
+    //    is requested via harness name, alias, wrapper path, codec_id, or tags.
+    for prohibited in [
+        "gemini",
+        "Gemini-CLI",
+        "/usr/local/bin/gemini.sh",
+        "antigravity",
+        "anti-gravity",
+        "anti_gravity",
+        "bin\\Antigravity.EXE",
+        "/opt/geminicli/run.sh",
+        "/opt/antigravitywrapper/start.sh",
+        "agy.cmd",
+        "google_gemini",
+    ] {
+        let mut inbound_only = RegisterRequest::new(format!("inbound-{prohibited}"), proc_id);
+        inbound_only.canonical_harness = Some(prohibited.to_owned());
+        let saved = reg
+            .register_host(inbound_only)
+            .await
+            .expect("inbound-only registration permitted");
+        assert!(!saved.record.headless_capable);
+
+        let mut forbidden = RegisterRequest::new(format!("forbidden-{prohibited}"), proc_id);
+        forbidden.canonical_harness = Some(prohibited.to_owned());
+        forbidden.headless_capable = true;
+        let err = reg
+            .register_host(forbidden)
+            .await
+            .expect_err("prohibited harness must reject headless_capable=true");
+        assert!(matches!(err, RegistryError::InvalidArgument(_)));
+    }
+
+    // Overwriting an active prohibited canonical_harness to elevate to headless must fail closed.
+    let mut elevate_attempt = RegisterRequest::new("inbound-gemini", proc_id);
+    elevate_attempt.canonical_harness = Some("custom".to_owned());
+    elevate_attempt.headless_capable = true;
+    assert!(matches!(
+        reg.register_host(elevate_attempt).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+
+    // Multi-registration shadowing: launcher with prohibited codec/tag blocks host headless_capable=true.
+    let mut prohibited_launcher = RegisterRequest::new("shadowed-agent", proc_id);
+    prohibited_launcher.codec_id = Some("antigravity-acp/v1".to_owned());
+    prohibited_launcher
+        .tags
+        .insert("Provider".to_owned(), serde_json::json!("gemini"));
+    reg.register_launcher(prohibited_launcher)
+        .await
+        .expect("inbound launcher registers");
+    let mut shadowing_host = RegisterRequest::new("shadowed-agent", proc_id);
+    shadowing_host.canonical_harness = Some("custom".to_owned());
+    shadowing_host.codec_id = Some("custom-acp/v1".to_owned());
+    shadowing_host
+        .tags
+        .insert("Provider".to_owned(), serde_json::json!("custom"));
+    shadowing_host.headless_capable = true;
+    assert!(matches!(
+        reg.register_host(shadowing_host).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+
+    // Smuggling prohibited harness through codec_id or case-varied / expanded tag keys fails closed.
+    let mut smuggled_codec = RegisterRequest::new("smuggled-codec", proc_id);
+    smuggled_codec.canonical_harness = Some("custom".to_owned());
+    smuggled_codec.codec_id = Some("antigravity-acp/v1".to_owned());
+    smuggled_codec.headless_capable = true;
+    assert!(matches!(
+        reg.register_host(smuggled_codec).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+
+    let mut smuggled_tag = RegisterRequest::new("smuggled-tag", proc_id);
+    smuggled_tag.canonical_harness = Some("custom".to_owned());
+    smuggled_tag
+        .tags
+        .insert("Provider".to_owned(), serde_json::json!("Google-Gemini"));
+    smuggled_tag.headless_capable = true;
+    assert!(matches!(
+        reg.register_host(smuggled_tag).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+
+    // 4. Backward compatibility: legacy v2 JSON lacking the new fields deserializes
+    //    cleanly with fail-closed `headless_capable == false`.
+    let legacy_json = serde_json::json!({
+        "protocol": membus_agent_registry::PROTOCOL_VERSION,
+        "id": "legacy-agent",
+        "generation": 1,
+        "revision": 1,
+        "state": "up",
+        "process": { "pid": 123, "creation_filetime": 456 },
+        "tags": {},
+        "registrations": [{
+            "registration_id": "caller",
+            "kind": "host",
+            "state": "up",
+            "process": { "pid": 123, "creation_filetime": 456 },
+            "tags": {}
+        }],
+        "last_event": "agent_up"
+    });
+    let mut decoded: membus_agent_registry::AgentRecord =
+        serde_json::from_value(legacy_json).expect("legacy record deserializes");
+    assert!(!decoded.headless_capable);
+    assert_eq!(
+        decoded.headless_policy_version,
+        membus_agent_registry::HEADLESS_POLICY_VERSION
+    );
+    decoded.validate("legacy-agent").expect("valid legacy record");
+
+    // Tampered record with prohibited harness + headless_capable=true is rejected by validate().
+    decoded.canonical_harness = Some("antigravity".to_owned());
+    decoded.headless_capable = true;
+    assert!(matches!(
+        decoded.validate("legacy-agent"),
+        Err(RegistryError::Corrupt(_))
+    ));
+}
