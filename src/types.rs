@@ -16,6 +16,46 @@ pub const HEADLESS_POLICY_VERSION: u32 = 1;
 /// Maximum UTF-8 byte length of a canonical harness identifier.
 pub const MAX_HARNESS_BYTES: usize = 128;
 
+/// Standard tag key associating an agent with a multi-machine local node (`managed-ai-node`).
+pub const NODE_ID_TAG_KEY: &str = "node_id";
+
+/// Resource prefix for multi-machine node liveness heartbeat leases (`node/<node_id>`).
+pub const NODE_LEASE_RESOURCE_PREFIX: &str = "node/";
+
+/// Maximum UTF-8 byte length of a multi-machine node identifier.
+pub const MAX_NODE_ID_BYTES: usize = 64;
+
+/// Validate a multi-machine node identifier (`[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, no `..` or separators).
+pub fn validate_node_id(node_id: &str) -> Result<(), RegistryError> {
+    if node_id.is_empty() || node_id.len() > MAX_NODE_ID_BYTES {
+        return Err(RegistryError::InvalidArgument(
+            "node_id length must be in 1..=64".to_owned(),
+        ));
+    }
+    if node_id.contains("..") || node_id.ends_with('.') {
+        return Err(RegistryError::InvalidArgument(format!(
+            "invalid node_id '{node_id}'"
+        )));
+    }
+    let bytes = node_id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(RegistryError::InvalidArgument(format!(
+            "invalid node_id '{node_id}' (only ASCII alphanumeric, '-', '_', '.' allowed)"
+        )));
+    }
+    Ok(())
+}
+
+/// Build the canonical lease resource identifier for a multi-machine node (`node/<node_id>`).
+pub fn node_lease_resource(node_id: &str) -> Result<String, RegistryError> {
+    validate_node_id(node_id)?;
+    Ok(format!("{NODE_LEASE_RESOURCE_PREFIX}{node_id}"))
+}
+
 const fn default_headless_policy_version() -> u32 {
     HEADLESS_POLICY_VERSION
 }

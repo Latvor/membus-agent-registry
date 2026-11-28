@@ -13,21 +13,25 @@ use std::collections::BTreeSet;
 
 use membus::{
     Ack, Client, ClientSnapshot, ClientSubscription, ExpectedVersion, IndexedMutation, LeaseGrant,
-    LeaseInfo, MutationOp, OrderedKeyFilter, OrderedQueryOptions, VersionGuard,
+    LeaseGuard, LeaseInfo, MutationOp, OrderedKeyFilter, OrderedQueryOptions, VersionGuard,
     WriteMutation,
 };
 
+mod node_leases;
+use self::node_leases::resolve_register_policy;
+
 use crate::platform::{probe_process, ProcessProbe};
+
 use crate::types::{
     agent_key, build_index_mutations, canonicalize_harness, decode_agent_id, encode_pid_prefix,
-    encode_state_prefix, encode_tag_prefix, evaluate_headless_policy,
-    evaluate_record_headless_policy, is_headless_prohibited_harness, lease_fence_key, validate_id,
-    validate_identity_policy_fields, validate_optional_fields, validate_registration_id,
-    validate_tags, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState, DownBasis,
-    EventKind, HeadlessPolicy, ProcessIdentity, RegisterRequest, RegistrationEntry,
-    RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
-    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, HEADLESS_POLICY_VERSION, IDX_BY_PID,
-    IDX_BY_STATE, IDX_BY_TAG, MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, PROTOCOL_VERSION,
+    encode_state_prefix, encode_tag_prefix, evaluate_headless_policy, lease_fence_key,
+    node_lease_resource, validate_id, validate_identity_policy_fields, validate_node_id,
+    validate_optional_fields, validate_registration_id, validate_tags, AgentChangeEvent,
+    AgentCounts, AgentPage, AgentRecord, AgentState, DownBasis, EventKind, ProcessIdentity,
+    RegisterRequest, RegistrationEntry, RegistrationKind, RegistryError, ResyncSnapshot,
+    UnregisterRequest, VersionedAgent, AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
+    HEADLESS_POLICY_VERSION, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG, MAX_PAGE_LIMIT,
+    MAX_REGISTRATIONS_PER_AGENT, NODE_ID_TAG_KEY, PROTOCOL_VERSION,
 };
 
 const MAX_KERNEL_DOWN_RETRIES: usize = 8;
@@ -492,6 +496,37 @@ impl AgentRegistryV2 {
         Ok(page)
     }
 
+    /// O(log N) paginated query for agents belonging to multi-machine `node_id`.
+    pub async fn list_by_node_id(
+        &self,
+        node_id: &str,
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<AgentPage, RegistryError> {
+        validate_node_id(node_id)?;
+        self.by_tag(NODE_ID_TAG_KEY, Some(node_id), after_cursor, limit).await
+    }
+
+    /// Acquire a fenced liveness heartbeat lease for multi-machine `node_id` (`node/<node_id>`).
+    pub async fn acquire_node_lease(
+        &self,
+        node_id: &str,
+        holder: &str,
+        ttl_ms: u64,
+    ) -> Result<LeaseGrant, RegistryError> {
+        self.acquire_lease(&node_lease_resource(node_id)?, holder, ttl_ms).await
+    }
+
+    /// Renew an active multi-machine node liveness heartbeat lease.
+    pub async fn renew_node_lease(&self, grant: &LeaseGrant, ttl_ms: u64) -> Result<LeaseGrant, RegistryError> {
+        self.renew_lease(grant, ttl_ms).await
+    }
+
+    /// Inspect token-free liveness metadata for multi-machine `node_id`.
+    pub async fn inspect_node_lease(&self, node_id: &str) -> Result<Option<LeaseInfo>, RegistryError> {
+        self.inspect_lease(&node_lease_resource(node_id)?).await
+    }
+
     /// Consistent aggregate state counts computed over `idx_ord("by_state")` in one MVCC snapshot.
     pub async fn counts(&self) -> Result<AgentCounts, RegistryError> {
         let snap = self.open_snapshot().await?;
@@ -761,6 +796,7 @@ impl AgentRegistryV2 {
             fence_key,
             expected,
             generation: grant.generation,
+            lease_guard: LeaseGuard::from_grant(grant),
         })
     }
 
@@ -777,8 +813,10 @@ impl AgentRegistryV2 {
 
         let mut guards = Vec::with_capacity(2);
         let mut mutations = Vec::with_capacity(2);
+        let mut lease_guards = Vec::with_capacity(1);
 
         if let Some(f) = fence {
+            lease_guards.push(f.lease_guard);
             guards.push(VersionGuard {
                 namespace: self.namespace.clone(),
                 key: f.fence_key.clone(),
@@ -813,11 +851,17 @@ impl AgentRegistryV2 {
             search_op: None,
         });
 
-        let commit = self
-            .client
-            .commit_indexed_tx(guards, mutations, self.ack)
-            .await
-            .map_err(RegistryError::from_membus)?;
+        let commit = if lease_guards.is_empty() {
+            self.client
+                .commit_indexed_tx(guards, mutations, self.ack)
+                .await
+                .map_err(RegistryError::from_membus)?
+        } else {
+            self.client
+                .commit_indexed_tx_with_leases(guards, lease_guards, mutations, self.ack)
+                .await
+                .map_err(RegistryError::from_membus)?
+        };
 
         let kv_version = *commit
             .versions
@@ -832,6 +876,7 @@ struct LeaseFenceGuard {
     fence_key: Vec<u8>,
     expected: ExpectedVersion,
     generation: u64,
+    lease_guard: LeaseGuard,
 }
 
 /// Pinned MVCC snapshot view over `AgentRegistryV2` for consistent multi-page reads.
@@ -1224,78 +1269,4 @@ fn apply_host_supersession(
         .registrations
         .retain(|r| r.kind == RegistrationKind::Launcher && r.state == AgentState::Up);
     Ok(())
-}
-
-fn resolve_register_policy(
-    record: &AgentRecord,
-    req: &RegisterRequest,
-    kind: RegistrationKind,
-    reg_id: &str,
-    new_entry: &RegistrationEntry,
-    normalized_harness: Option<String>,
-) -> Result<(Option<String>, Option<String>, HeadlessPolicy), RegistryError> {
-    let existing_has_up = record.registrations.iter().any(|r| r.state == AgentState::Up);
-    if existing_has_up
-        && record
-            .canonical_harness
-            .as_deref()
-            .is_some_and(is_headless_prohibited_harness)
-    {
-        if req.headless_capable {
-            return Err(RegistryError::InvalidArgument(
-                "headless execution is prohibited: existing active prohibited harness cannot be elevated"
-                    .to_owned(),
-            ));
-        }
-        if let Some(ref incoming) = normalized_harness {
-            if !is_headless_prohibited_harness(incoming) {
-                return Err(RegistryError::InvalidArgument(format!(
-                    "cannot overwrite active prohibited canonical_harness with '{incoming}'"
-                )));
-            }
-        }
-    }
-
-    let next_logical_id = req.logical_id.clone().or_else(|| record.logical_id.clone());
-    let next_harness = normalized_harness.or_else(|| record.canonical_harness.clone());
-
-    let mut preview_regs = record.registrations.clone();
-    if let Some(pos) = preview_regs
-        .iter()
-        .position(|r| r.registration_id == reg_id)
-    {
-        preview_regs[pos] = new_entry.clone();
-    } else {
-        preview_regs.push(new_entry.clone());
-    }
-    let has_live_host_after = preview_regs
-        .iter()
-        .any(|r| r.kind == RegistrationKind::Host && r.state == AgentState::Up);
-    let next_codec_preview = if kind == RegistrationKind::Host || !has_live_host_after {
-        if record.process != req.process || req.codec_id.is_some() {
-            req.codec_id.as_deref()
-        } else {
-            record.codec_id.as_deref()
-        }
-    } else {
-        record.codec_id.as_deref()
-    };
-
-    let merged_tags_preview = AgentRecord::merged_tags(&preview_regs);
-    let final_policy = evaluate_record_headless_policy(
-        req.headless_capable,
-        next_harness.as_deref(),
-        next_codec_preview,
-        &merged_tags_preview,
-        &preview_regs,
-    );
-    if req.headless_capable && !final_policy.headless_capable {
-        return Err(RegistryError::InvalidArgument(format!(
-            "headless execution is prohibited: {}",
-            final_policy
-                .denied_reason
-                .unwrap_or_else(|| "headless_prohibited_harness".to_owned())
-        )));
-    }
-    Ok((next_logical_id, next_harness, final_policy))
 }

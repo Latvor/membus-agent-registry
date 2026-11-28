@@ -31,7 +31,7 @@
     },
     {
       "name": "registry",
-      "globs": ["src/registry.rs"]
+      "globs": ["src/registry.rs", "src/registry/**"]
     },
     {
       "name": "platform",
