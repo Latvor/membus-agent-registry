@@ -623,6 +623,8 @@ impl AgentRegistryV2 {
     /// Acquire an exclusive fenced lease in `CF_LEASE` via `membus` v2 `LeaseManager` and
     /// immediately advance the monotonic `CF_KV` generation fence so any prior holder's
     /// in-flight `VersionGuard` fails closed before the new holder even writes.
+    /// If publication fails, release the exact acquired grant. A cleanup failure
+    /// returns both errors so callers can inspect ownership before retrying.
     pub async fn acquire_lease(
         &self,
         resource: &str,
@@ -635,8 +637,15 @@ impl AgentRegistryV2 {
             .acquire_lease(&self.namespace, resource, holder, ttl_ms)
             .await
             .map_err(RegistryError::from_membus)?;
-        self.advance_lease_fence(&fence_key, grant.generation)
-            .await?;
+        if let Err(fence) = self.advance_lease_fence(&fence_key, grant.generation).await {
+            return match self.release_lease(&grant).await {
+                Ok(()) => Err(fence),
+                Err(release) => Err(RegistryError::LeaseFenceCleanup {
+                    fence: Box::new(fence),
+                    release: Box::new(release),
+                }),
+            };
+        }
         Ok(grant)
     }
 

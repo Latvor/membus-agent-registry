@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use membus::{
-    Client, ExpectedVersion, MembusServer, RocksDbStorage, ServerConfig, ServerHandle,
+    AclGrant, AuthConfig, Client, ExpectedVersion, MembusServer, Permission, Principal,
+    RocksDbStorage, ServerConfig, ServerHandle, TokenBinding,
     SignalBroker, SignalConfig, SignalKind, SignalPublisher, SignalRing, StorageConfig,
     StorageEngine,
 };
@@ -26,6 +27,10 @@ struct TestEnv {
 
 impl TestEnv {
     async fn start() -> Self {
+        Self::start_with_auth(None).await
+    }
+
+    async fn start_with_auth(auth: Option<AuthConfig>) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -42,11 +47,14 @@ impl TestEnv {
             ring,
             signal_cfg,
         ));
-        let server = MembusServer::new(
+        let mut server = MembusServer::new(
             Arc::clone(&storage) as Arc<dyn StorageEngine>,
             broker,
             ServerConfig::default(),
         );
+        if let Some(auth) = auth {
+            server = server.with_auth(auth);
+        }
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
         let server_handle = server.bind_tcp(addr).await.expect("bind tcp");
         let client = Client::connect(server_handle.endpoint())
@@ -60,6 +68,101 @@ impl TestEnv {
             registry,
         }
     }
+}
+
+#[tokio::test]
+async fn refused_fence_write_releases_only_the_failed_acquisition() {
+    let resource = "fixture-lease";
+    let fence_key = membus_agent_registry::lease_fence_key(resource).unwrap();
+    let credential_source = TempDir::new().unwrap();
+    let credential = credential_source.path().file_name().unwrap().to_str().unwrap();
+    let grants = vec![
+        AclGrant {
+            namespace_pattern: "agents-test".into(),
+            key_prefix: resource.as_bytes().to_vec(),
+            permissions: vec![Permission::Read, Permission::Write],
+        },
+        AclGrant {
+            namespace_pattern: "agents-test".into(),
+            key_prefix: fence_key.clone(),
+            permissions: vec![Permission::Read],
+        },
+    ];
+    let env = TestEnv::start_with_auth(Some(AuthConfig::enforced(vec![TokenBinding {
+        token: credential.to_owned(),
+        principal: Principal { id: "fixture-writer".into(), grants },
+    }]))).await;
+    let registry = &env.registry;
+    registry.client().authenticate(credential).await.unwrap();
+    assert!(matches!(
+        registry.acquire_lease(resource, "first-holder", 30_000).await,
+        Err(RegistryError::Membus(membus::MembusError::Unauthorized(_)))
+    ));
+    assert!(registry.inspect_lease(resource).await.unwrap().is_none());
+    assert!(registry.client().get(registry.namespace(), &fence_key).await.unwrap().is_none());
+    let next = registry.client().acquire_lease(registry.namespace(), resource, "second-holder", 30_000)
+        .await.unwrap();
+    assert_eq!(next.generation, 2, "the first grant was acquired before refusal");
+    assert_eq!(registry.inspect_lease(resource).await.unwrap().unwrap().holder, "second-holder");
+    registry.release_lease(&next).await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn immediate_and_sharded_exit_reconcile_after_publisher_queue_saturation() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let env = TestEnv::start().await;
+    let registry = &env.registry;
+    let watcher = ProcessWatcher::spawn(registry.clone(), WatcherConfig::default()).unwrap();
+    let spawn = || Command::new("cmd.exe")
+        .args(["/D", "/Q", "/C", "set /p fixture="])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(0x0800_0000).spawn().unwrap();
+    let mut child = spawn();
+    let identity = inspect_live_pid(child.id()).unwrap();
+    for id in ["sharded-exit", "immediate-exit"] {
+        let written = registry.register_host(RegisterRequest::new(id, identity)).await.unwrap();
+        assert_eq!(written.record.state, AgentState::Up);
+    }
+    let mut sub = registry.resync_and_subscribe().await.unwrap().1;
+    watcher.watch("sharded-exit", identity).unwrap();
+
+    // This current-thread runtime cannot drain notices until the next await.
+    let me = current_process_identity().unwrap();
+    let stale = ProcessIdentity::new(me.pid, me.creation_filetime.saturating_add(1));
+    for _ in 0..1024 {
+        watcher.watch("queue-filler", stale).unwrap();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while watcher.stats().watched_processes != 0 {
+        assert!(std::time::Instant::now() < deadline, "shard did not observe exit");
+        std::thread::yield_now();
+    }
+    watcher.watch("immediate-exit", identity).unwrap();
+    let mut receipts = BTreeMap::new();
+    timeout(Duration::from_secs(15), async {
+        while receipts.len() < 2 {
+            let event = sub.next_event().await.unwrap().unwrap();
+            if let Some(record) = event.record_hint {
+                assert_eq!(record.process, identity);
+                assert_eq!(record.last_event, EventKind::KernelDown);
+                receipts.insert(event.agent_id, event.kv_version);
+            }
+        }
+    }).await.unwrap();
+    for id in ["sharded-exit", "immediate-exit"] {
+        let current = registry.get(id).await.unwrap().unwrap();
+        assert_eq!(current.kv_version, receipts[id]);
+        assert_eq!(current.record.state, AgentState::Down);
+        assert_eq!(current.record.registrations[0].process, identity);
+        assert_eq!(current.record.registrations[0].state, AgentState::Down);
+    }
+    assert_eq!(watcher.stats().published_downs, 2);
+    timeout(Duration::from_secs(15), watcher.shutdown()).await.unwrap();
 }
 
 #[tokio::test]

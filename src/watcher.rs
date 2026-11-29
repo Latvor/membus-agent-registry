@@ -101,6 +101,7 @@ pub struct ProcessWatcher {
     router: Arc<Mutex<SharedRouter>>,
     counters: Arc<Counters>,
     exit_tx: mpsc::Sender<ExitNotice>,
+    reconcile_tx: mpsc::Sender<ExitNotice>,
     shutdown_flag: Arc<AtomicBool>,
     publisher_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -117,6 +118,7 @@ impl ProcessWatcher {
         }
 
         let (exit_tx, mut exit_rx) = mpsc::channel::<ExitNotice>(EXIT_CHANNEL_CAPACITY);
+        let (reconcile_tx, mut reconcile_rx) = mpsc::channel::<ExitNotice>(EXIT_CHANNEL_CAPACITY);
         let counters = Arc::new(Counters {
             closed_handles: AtomicU64::new(0),
             published_downs: AtomicU64::new(0),
@@ -127,7 +129,12 @@ impl ProcessWatcher {
         let pub_shutdown = Arc::clone(&shutdown_flag);
 
         let publisher_task = tokio::spawn(async move {
-            while let Some(notice) = exit_rx.recv().await {
+            loop {
+                let notice = tokio::select! {
+                    Some(notice) = exit_rx.recv() => notice,
+                    Some(notice) = reconcile_rx.recv() => notice,
+                    else => break,
+                };
                 for agent_id in notice.agent_ids {
                     let mut attempt = 0usize;
                     let mut backoff_ms = 10u64;
@@ -173,6 +180,7 @@ impl ProcessWatcher {
             })),
             counters,
             exit_tx,
+            reconcile_tx,
             shutdown_flag,
             publisher_task: Mutex::new(Some(publisher_task)),
         })
@@ -183,6 +191,8 @@ impl ProcessWatcher {
     /// - If `identity` is already watched, shares its existing kernel handle (zero duplicate handles).
     /// - If the OS proves the process has already exited or the creation timestamp mismatched,
     ///   immediately queues a `kernel-down` publication without retaining a handle.
+    ///   If both bounded publication queues are full, returns `RegistryError::Capacity`;
+    ///   the caller can retry the same process identity.
     /// - If the process is inaccessible (e.g., access denied), returns
     ///   [`RegistryError::ProcessUnknown`] and never publishes a false down.
     pub fn watch(&self, agent_id: &str, identity: ProcessIdentity) -> Result<(), RegistryError> {
@@ -233,16 +243,10 @@ impl ProcessWatcher {
         let handle = match ProcessHandle::open(identity.pid, Some(identity.creation_filetime)) {
             Ok(h) => h,
             Err(OpenProcessError::Absent) => {
-                self.dispatch_exit(identity, vec![agent_id.to_owned()], DownBasis::KernelProcessAbsent);
-                return Ok(());
+                return self.dispatch_exit(identity, agent_id, DownBasis::KernelProcessAbsent);
             }
             Err(OpenProcessError::CreationMismatch { .. }) => {
-                self.dispatch_exit(
-                    identity,
-                    vec![agent_id.to_owned()],
-                    DownBasis::KernelCreationTimeMismatch,
-                );
-                return Ok(());
+                return self.dispatch_exit(identity, agent_id, DownBasis::KernelCreationTimeMismatch);
             }
             Err(OpenProcessError::Inaccessible(err)) => {
                 return Err(RegistryError::ProcessUnknown(format!(
@@ -257,12 +261,7 @@ impl ProcessWatcher {
             Ok(true) => {
                 drop(handle);
                 self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-                self.dispatch_exit(
-                    identity,
-                    vec![agent_id.to_owned()],
-                    DownBasis::KernelWaitExactIdentity,
-                );
-                return Ok(());
+                return self.dispatch_exit(identity, agent_id, DownBasis::KernelWaitExactIdentity);
             }
             Ok(false) => {}
             Err(err) => {
@@ -419,7 +418,7 @@ impl ProcessWatcher {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        // Drop `self` (including `exit_tx`) so `exit_rx.recv()` drains and terminates.
+        // Drop both senders so the publisher drains both queues and terminates.
         drop(self);
         if let Some(handle) = task {
             let _ = handle.await;
@@ -453,20 +452,36 @@ impl ProcessWatcher {
         }
     }
 
-    fn dispatch_exit(&self, identity: ProcessIdentity, agent_ids: Vec<String>, basis: DownBasis) {
-        if agent_ids.is_empty() {
-            return;
-        }
-        if self
-            .exit_tx
-            .try_send(ExitNotice {
-                identity,
-                agent_ids,
-                basis,
-            })
-            .is_err()
-        {
-            self.counters.wait_errors.fetch_add(1, Ordering::Relaxed);
+    fn dispatch_exit(
+        &self,
+        identity: ProcessIdentity,
+        agent_id: &str,
+        basis: DownBasis,
+    ) -> Result<(), RegistryError> {
+        use mpsc::error::TrySendError;
+
+        let notice = ExitNotice {
+            identity,
+            agent_ids: vec![agent_id.to_owned()],
+            basis,
+        };
+        let result = match self.exit_tx.try_send(notice) {
+            Err(TrySendError::Full(notice)) => self.reconcile_tx.try_send(notice),
+            result => result,
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.counters.wait_errors.fetch_add(1, Ordering::Relaxed);
+                Err(match error {
+                    TrySendError::Full(_) => {
+                        RegistryError::Capacity("exit reconciliation queue is full".to_owned())
+                    }
+                    TrySendError::Closed(_) => {
+                        RegistryError::Conflict("exit publisher is closed".to_owned())
+                    }
+                })
+            }
         }
     }
 }

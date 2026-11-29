@@ -316,6 +316,12 @@ pub enum RegistryError {
         expires_at_ms: u64,
     },
 
+    #[error("lease fence publication failed ({fence}); grant release failed ({release})")]
+    LeaseFenceCleanup {
+        fence: Box<RegistryError>,
+        release: Box<RegistryError>,
+    },
+
     #[error("corrupt stored record: {0}")]
     Corrupt(String),
 
