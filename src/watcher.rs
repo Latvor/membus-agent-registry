@@ -95,6 +95,31 @@ struct Counters {
     wait_errors: AtomicU64,
 }
 
+impl SharedRouter {
+    fn attach_existing(
+        &mut self,
+        identity: ProcessIdentity,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<bool, RegistryError> {
+        let Some((_, agents)) = self.by_identity.get_mut(&identity) else {
+            return Ok(false);
+        };
+        if !agents.contains(agent_id) && agents.len() >= limit {
+            return Err(RegistryError::Capacity(format!(
+                "watched agents for pid {} exceed {limit}",
+                identity.pid
+            )));
+        }
+        agents.insert(agent_id.to_owned());
+        self.by_agent
+            .entry(agent_id.to_owned())
+            .or_default()
+            .insert(identity);
+        Ok(true)
+    }
+}
+
 /// Event-driven OS kernel process watcher wired directly to [`AgentRegistryV2`].
 pub struct ProcessWatcher {
     config: WatcherConfig,
@@ -216,19 +241,7 @@ impl ProcessWatcher {
                     "process watcher is shutting down".to_owned(),
                 ));
             }
-            if let Some((_, agents)) = router.by_identity.get_mut(&identity) {
-                if !agents.contains(agent_id) && agents.len() >= self.config.max_agents_per_process {
-                    return Err(RegistryError::Capacity(format!(
-                        "watched agents for pid {} exceed {}",
-                        identity.pid, self.config.max_agents_per_process
-                    )));
-                }
-                agents.insert(agent_id.to_owned());
-                router
-                    .by_agent
-                    .entry(agent_id.to_owned())
-                    .or_default()
-                    .insert(identity);
+            if router.attach_existing(identity, agent_id, self.config.max_agents_per_process)? {
                 return Ok(());
             }
             if router.by_identity.len() >= self.config.max_watched_processes {
@@ -288,22 +301,13 @@ impl ProcessWatcher {
         }
 
         // Re-check race where another thread added the same identity concurrently.
-        if let Some((_, agents)) = router.by_identity.get_mut(&identity) {
-            drop(handle);
-            self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-            if !agents.contains(agent_id) && agents.len() >= self.config.max_agents_per_process {
-                return Err(RegistryError::Capacity(format!(
-                    "watched agents for pid {} exceed {}",
-                    identity.pid, self.config.max_agents_per_process
-                )));
+        match router.attach_existing(identity, agent_id, self.config.max_agents_per_process) {
+            Ok(false) => {}
+            result => {
+                drop(handle);
+                self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
+                return result.map(|_| ());
             }
-            agents.insert(agent_id.to_owned());
-            router
-                .by_agent
-                .entry(agent_id.to_owned())
-                .or_default()
-                .insert(identity);
-            return Ok(());
         }
 
         if router.by_identity.len() >= self.config.max_watched_processes {

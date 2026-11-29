@@ -123,6 +123,57 @@ fn parse_tags_json(raw: &str) -> Result<BTreeMap<String, serde_json::Value>, Str
     Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
+async fn register(
+    reg: &AgentRegistryV2,
+    cmd: &str,
+    tail: &[String],
+) -> Result<serde_json::Value, String> {
+    if tail.len() < 2 {
+        return Err(format!("{cmd} requires <id> <pid>"));
+    }
+    let id = tail[0].clone();
+    let pid: u32 = tail[1]
+        .parse()
+        .map_err(|_| "pid must be an unsigned 32-bit integer")?;
+    let mut creation = None;
+    let mut req_id = None;
+    let mut socket = None;
+    let mut codec_id = None;
+    let mut tags = BTreeMap::new();
+    let mut i = 2;
+    while i < tail.len() {
+        let flag = tail[i].as_str();
+        i += 1;
+        let val = tail
+            .get(i)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        match flag {
+            "--creation-filetime" => {
+                creation = Some(val.parse::<u64>().map_err(|_| "invalid creation-filetime")?);
+            }
+            "--registration-id" => req_id = Some(val.clone()),
+            "--socket" => socket = Some(val.clone()),
+            "--codec-id" => codec_id = Some(val.clone()),
+            "--tags-json" => tags = parse_tags_json(val)?,
+            other => return Err(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let proc_id = resolve_process(pid, creation)?;
+    let mut req = RegisterRequest::new(id, proc_id);
+    req.registration_id = req_id;
+    req.socket = socket;
+    req.codec_id = codec_id;
+    req.tags = tags;
+    let res = if cmd == "register-launcher" {
+        reg.register_launcher(req).await
+    } else {
+        reg.register_host(req).await
+    }
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
+
 async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     let client = Client::connect(&cli.endpoint)
         .await
@@ -133,52 +184,7 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     let tail = &cli.command[1..];
 
     match cmd {
-        "register" | "register-launcher" => {
-            if tail.len() < 2 {
-                return Err(format!("{cmd} requires <id> <pid>"));
-            }
-            let id = tail[0].clone();
-            let pid: u32 = tail[1]
-                .parse()
-                .map_err(|_| "pid must be an unsigned 32-bit integer")?;
-            let mut creation = None;
-            let mut req_id = None;
-            let mut socket = None;
-            let mut codec_id = None;
-            let mut tags = BTreeMap::new();
-            let mut i = 2;
-            while i < tail.len() {
-                let flag = tail[i].as_str();
-                i += 1;
-                let val = tail
-                    .get(i)
-                    .ok_or_else(|| format!("{flag} requires a value"))?;
-                match flag {
-                    "--creation-filetime" => {
-                        creation = Some(val.parse::<u64>().map_err(|_| "invalid creation-filetime")?);
-                    }
-                    "--registration-id" => req_id = Some(val.clone()),
-                    "--socket" => socket = Some(val.clone()),
-                    "--codec-id" => codec_id = Some(val.clone()),
-                    "--tags-json" => tags = parse_tags_json(val)?,
-                    other => return Err(format!("unknown option '{other}'")),
-                }
-                i += 1;
-            }
-            let proc_id = resolve_process(pid, creation)?;
-            let mut req = RegisterRequest::new(id, proc_id);
-            req.registration_id = req_id;
-            req.socket = socket;
-            req.codec_id = codec_id;
-            req.tags = tags;
-            let res = if cmd == "register-launcher" {
-                reg.register_launcher(req).await
-            } else {
-                reg.register_host(req).await
-            }
-            .map_err(|e| e.to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
-        }
+        "register" | "register-launcher" => register(&reg, cmd, tail).await,
         "unregister" => {
             if tail.len() < 2 {
                 return Err("unregister requires <id> <pid>".to_owned());
