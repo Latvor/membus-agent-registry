@@ -18,6 +18,33 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
+const OMITTED_V2_FIELDS: &[u8] = concat!(
+    r#"{"protocol":"membus.agent-registry/2","id":"wire-fixture","generation":1,"revision":1,"#,
+    r#""state":"up","process":{"pid":42,"creation_filetime":123456},"registrations":["#,
+    r#"{"registration_id":"caller","kind":"host","state":"up","#,
+    r#""process":{"pid":42,"creation_filetime":123456}}],"last_event":"agent_up"}"#
+)
+.as_bytes();
+const DEFAULT_V2_FIELDS: &[u8] = concat!(
+    r#"{"protocol":"membus.agent-registry/2","id":"wire-fixture","generation":1,"revision":1,"#,
+    r#""state":"up","process":{"pid":42,"creation_filetime":123456},"tags":{},"registrations":["#,
+    r#"{"registration_id":"caller","kind":"host","state":"up","#,
+    r#""process":{"pid":42,"creation_filetime":123456},"tags":{}}],"#,
+    r#""last_event":"agent_up","headless_capable":false,"headless_policy_version":1}"#
+)
+.as_bytes();
+const EXPLICIT_V2_FIELDS: &[u8] = concat!(
+    r#"{"protocol":"membus.agent-registry/2","id":"wire-fixture","generation":1,"revision":1,"#,
+    r#""state":"up","process":{"pid":42,"creation_filetime":123456},"#,
+    r#""socket":"fixture-socket","codec_id":"fixture-codec","tags":{"a":"λ","z":true},"#,
+    r#""registrations":[{"registration_id":"fixture-registration","kind":"host","state":"up","#,
+    r#""process":{"pid":42,"creation_filetime":123456},"socket":"fixture-socket","#,
+    r#""codec_id":"fixture-codec","tags":{"a":"λ","z":true}}],"last_event":"agent_up","#,
+    r#""logical_id":"fixture-logical","canonical_harness":"codex","#,
+    r#""headless_capable":true,"headless_policy_version":1}"#
+)
+.as_bytes();
+
 struct TestEnv {
     _dir: TempDir,
     storage: Arc<RocksDbStorage>,
@@ -67,6 +94,125 @@ impl TestEnv {
             _server_handle: server_handle,
             registry,
         }
+    }
+}
+
+#[tokio::test]
+async fn registration_wire_editions_preserve_bytes_and_refuse_incompatible_records() {
+    let env = TestEnv::start().await;
+    let registry = &env.registry;
+    let id = "wire-fixture";
+    let key = membus_agent_registry::types::agent_key(id).unwrap();
+    assert_eq!(key, b"agent/776972652d66697874757265");
+    assert_eq!(membus_agent_registry::decode_agent_id(&key).unwrap(), id);
+    assert_eq!(
+        membus_agent_registry::lease_fence_key("node/wire").unwrap(),
+        b"lease_fence/6e6f64652f77697265"
+    );
+    let namespace = registry.namespace();
+    let client = registry.client();
+    let identity = ProcessIdentity::new(42, 123456);
+
+    let mut explicit = RegisterRequest::new(id, identity);
+    explicit.registration_id = Some("fixture-registration".into());
+    explicit.socket = Some("fixture-socket".into());
+    explicit.codec_id = Some("fixture-codec".into());
+    explicit.tags = BTreeMap::from([("z".into(), json!(true)), ("a".into(), json!("λ"))]);
+    explicit.logical_id = Some("fixture-logical".into());
+    explicit.canonical_harness = Some("codex".into());
+    explicit.headless_capable = true;
+    let registered = registry.register_host(explicit).await.unwrap();
+    assert_eq!(registry.get(id).await.unwrap().unwrap(), registered);
+    let committed = client.get(namespace, &key).await.unwrap().unwrap();
+    assert_eq!(committed.meta.version, registered.kv_version);
+    assert_eq!(committed.value, EXPLICIT_V2_FIELDS);
+    assert_eq!(
+        serde_json::to_vec(&registered.record).unwrap(),
+        EXPLICIT_V2_FIELDS
+    );
+    let postings = membus_agent_registry::build_index_mutations(&registered.record).unwrap();
+    let ordered: Vec<_> = postings
+        .ordered
+        .iter()
+        .map(|row| (row.index_id.as_str(), row.sort_key.as_slice()))
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            ("by_state", b"up\x1fwire-fixture".as_slice()),
+            ("by_pid", b"\0\0\0\x2a\0\0\0\0\0\x01\xe2\x40wire-fixture"),
+            ("by_tag", b"a\0\0\xce\xbb\0\0wire-fixture"),
+            ("by_tag", b"z\0\0true\0\0wire-fixture"),
+        ]
+    );
+    let summary = concat!(
+        r#"{"id":"wire-fixture","state":"up","generation":1,"revision":1,"#,
+        r#""process":{"pid":42,"creation_filetime":123456},"socket":"fixture-socket","#,
+        r#""logical_id":"fixture-logical","canonical_harness":"codex","#,
+        r#""headless_capable":true,"headless_policy_version":1}"#
+    )
+    .as_bytes();
+    assert!(postings.ordered.iter().all(|row| row.summary == summary));
+
+    for input in [OMITTED_V2_FIELDS, DEFAULT_V2_FIELDS] {
+        client
+            .put(namespace, &key, input, membus::Ack::Flush)
+            .await
+            .unwrap();
+        let received = registry.get(id).await.unwrap().unwrap();
+        let record: &membus_agent_registry::types::AgentRecord = &received.record;
+        assert_eq!(serde_json::to_vec(record).unwrap(), DEFAULT_V2_FIELDS);
+        assert_eq!(
+            registry
+                .register_host(RegisterRequest::new(id, identity))
+                .await
+                .unwrap(),
+            received
+        );
+        let stored = client.get(namespace, &key).await.unwrap().unwrap();
+        assert_eq!(stored.meta.version, received.kv_version);
+        assert_eq!(stored.value, input);
+    }
+
+    let defaults = serde_json::from_slice::<serde_json::Value>(DEFAULT_V2_FIELDS).unwrap();
+    let mut old_protocol = defaults.clone();
+    old_protocol["protocol"] = json!("membus.registry/1");
+    let mut future_protocol = defaults.clone();
+    future_protocol["protocol"] = json!("membus.agent-registry/3");
+    let mut missing_protocol = defaults.clone();
+    missing_protocol.as_object_mut().unwrap().remove("protocol");
+    let mut missing_birth = defaults.clone();
+    missing_birth["registrations"][0]["process"]
+        .as_object_mut()
+        .unwrap()
+        .remove("creation_filetime");
+    let mut unknown_field = defaults;
+    unknown_field["registrations"][0]["future_field"] = json!(true);
+
+    for (input, message) in [
+        (old_protocol, "unsupported protocol 'membus.registry/1'"),
+        (future_protocol, "unsupported protocol 'membus.agent-registry/3'"),
+        (missing_protocol, "missing field `protocol`"),
+        (missing_birth, "missing field `creation_filetime`"),
+        (unknown_field, "unknown field `future_field`"),
+    ] {
+        let raw = serde_json::to_vec(&input).unwrap();
+        client
+            .put(namespace, &key, &raw, membus::Ack::Flush)
+            .await
+            .unwrap();
+        let before = client.get(namespace, &key).await.unwrap().unwrap();
+        for result in [
+            registry.get(id).await.map(|record| record.unwrap()),
+            registry.register_host(RegisterRequest::new(id, identity)).await,
+        ] {
+            assert!(
+                matches!(result, Err(RegistryError::Corrupt(detail)) if detail.contains(message))
+            );
+        }
+        let after = client.get(namespace, &key).await.unwrap().unwrap();
+        assert_eq!(after.meta.version, before.meta.version);
+        assert_eq!(after.value, raw);
     }
 }
 

@@ -39,7 +39,7 @@
     },
     {
       "name": "types",
-      "globs": ["src/types.rs"]
+      "globs": ["src/types.rs", "src/types/**"]
     }
   ],
   "allowed_edges": [

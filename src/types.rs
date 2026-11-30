@@ -1,11 +1,19 @@
 //! Typed domain models, validation rules, and secondary-index key encoders for `membus-agent-registry`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use membus::index::encode_order_preserving;
-use membus::{IndexMutations, MembusError, OrderedIndexEntry, SignalKind};
+use membus::{MembusError, SignalKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+mod keys;
+
+pub use keys::{
+    agent_key, build_index_mutations, canonical_tag_value, decode_agent_id, encode_pid_prefix,
+    encode_pid_sort_key, encode_state_prefix, encode_state_sort_key, encode_tag_prefix,
+    encode_tag_sort_key, lease_fence_key, AGENT_KEY_PREFIX, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
+    LEASE_FENCE_KEY_PREFIX, MAX_TAG_INDEX_ENTRIES, MAX_TAG_VAL_BYTES,
+};
 
 /// Protocol version recorded in persisted [`AgentRecord`] values.
 pub const PROTOCOL_VERSION: &str = "membus.agent-registry/2";
@@ -236,15 +244,6 @@ pub fn evaluate_record_headless_policy(
 /// Default membus namespace used by [`crate::AgentRegistryV2`].
 pub const DEFAULT_NAMESPACE: &str = "agent-registry";
 
-/// Ordered secondary index for O(log N) lookup by `(pid_be, creation_be, id)`.
-pub const IDX_BY_PID: &str = "by_pid";
-
-/// Ordered secondary index for O(log N) listing and counting by `(state, id)`.
-pub const IDX_BY_STATE: &str = "by_state";
-
-/// Ordered secondary index for O(log N) queries by `(tag_key, tag_value, id)`.
-pub const IDX_BY_TAG: &str = "by_tag";
-
 /// Maximum UTF-8 byte length of an agent identifier.
 pub const MAX_ID_BYTES: usize = 384;
 
@@ -260,14 +259,8 @@ pub const MAX_CODEC_ID_BYTES: usize = 4096;
 /// Maximum serialized UTF-8 byte length of an agent's tag map.
 pub const MAX_TAGS_BYTES: usize = 65536;
 
-/// Maximum indexed tag entries per agent record (bounds `IndexMutations` postings).
-pub const MAX_TAG_INDEX_ENTRIES: usize = 64;
-
 /// Maximum individual tag key length in bytes.
 pub const MAX_TAG_KEY_BYTES: usize = 256;
-
-/// Maximum canonicalized tag value length in bytes when indexed in `by_tag`.
-pub const MAX_TAG_VAL_BYTES: usize = 512;
 
 /// Maximum distinct registration contributions per agent record.
 pub const MAX_REGISTRATIONS_PER_AGENT: usize = 64;
@@ -277,12 +270,6 @@ pub const MAX_PAGE_LIMIT: usize = 256;
 
 /// Default page size when caller passes 0 or omits a limit.
 pub const DEFAULT_PAGE_LIMIT: usize = 64;
-
-/// Prefix for primary agent KV keys (`agent/<hex-id>`).
-pub const AGENT_KEY_PREFIX: &[u8] = b"agent/";
-
-/// Prefix for monotonic lease-generation fence keys (`lease_fence/<hex-resource>`).
-pub const LEASE_FENCE_KEY_PREFIX: &[u8] = b"lease_fence/";
 
 /// Unified error type returned by `membus-agent-registry` operations.
 #[derive(Debug, Error)]
@@ -816,183 +803,4 @@ pub fn validate_tags(tags: &BTreeMap<String, serde_json::Value>) -> Result<(), R
         }
     }
     Ok(())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn hex_decode(hex: &str) -> Result<Vec<u8>, RegistryError> {
-    if !hex.len().is_multiple_of(2) {
-        return Err(RegistryError::Corrupt("odd-length hex key".to_owned()));
-    }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.as_chunks::<2>().0 {
-        let hi = from_hex_nibble(chunk[0])?;
-        let lo = from_hex_nibble(chunk[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn from_hex_nibble(b: u8) -> Result<u8, RegistryError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(RegistryError::Corrupt("invalid hex byte in key".to_owned())),
-    }
-}
-
-/// Encode primary `CF_KV` key `agent/<hex_id>` for an agent.
-pub fn agent_key(id: &str) -> Result<Vec<u8>, RegistryError> {
-    validate_id(id)?;
-    let mut out = Vec::with_capacity(AGENT_KEY_PREFIX.len() + id.len() * 2);
-    out.extend_from_slice(AGENT_KEY_PREFIX);
-    out.extend_from_slice(hex_encode(id.as_bytes()).as_bytes());
-    Ok(out)
-}
-
-/// Decode a primary `CF_KV` key `agent/<hex_id>` back into the UTF-8 agent identifier.
-pub fn decode_agent_id(key: &[u8]) -> Result<String, RegistryError> {
-    let hex_part = key
-        .strip_prefix(AGENT_KEY_PREFIX)
-        .ok_or_else(|| RegistryError::Corrupt("key missing agent/ prefix".to_owned()))?;
-    let hex_str = std::str::from_utf8(hex_part)
-        .map_err(|_| RegistryError::Corrupt("non-utf8 hex agent key".to_owned()))?;
-    let raw = hex_decode(hex_str)?;
-    String::from_utf8(raw).map_err(|_| RegistryError::Corrupt("non-utf8 agent id".to_owned()))
-}
-
-/// Encode monotonic lease-generation fence key `lease_fence/<hex_resource>` stored in `CF_KV`.
-pub fn lease_fence_key(resource: &str) -> Result<Vec<u8>, RegistryError> {
-    if resource.is_empty() || resource.len() > MAX_ID_BYTES || resource.as_bytes().contains(&0) {
-        return Err(RegistryError::InvalidArgument(
-            "lease resource must be non-empty UTF-8 without NUL".to_owned(),
-        ));
-    }
-    let mut out = Vec::with_capacity(LEASE_FENCE_KEY_PREFIX.len() + resource.len() * 2);
-    out.extend_from_slice(LEASE_FENCE_KEY_PREFIX);
-    out.extend_from_slice(hex_encode(resource.as_bytes()).as_bytes());
-    Ok(out)
-}
-
-/// Encode `idx_ord("by_pid")` sort key: `(pid_be: 4B, creation_be: 8B, id_bytes)`.
-pub fn encode_pid_sort_key(pid: u32, creation_filetime: u64, id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + id.len());
-    out.extend_from_slice(&pid.to_be_bytes());
-    out.extend_from_slice(&creation_filetime.to_be_bytes());
-    out.extend_from_slice(id.as_bytes());
-    out
-}
-
-/// Encode `idx_ord("by_pid")` prefix filter for a PID with optional exact `creation_filetime`.
-pub fn encode_pid_prefix(pid: u32, creation_filetime: Option<u64>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
-    out.extend_from_slice(&pid.to_be_bytes());
-    if let Some(created) = creation_filetime {
-        out.extend_from_slice(&created.to_be_bytes());
-    }
-    out
-}
-
-/// Encode `idx_ord("by_state")` sort key: `state_ascii + 0x1F + id_bytes`.
-pub fn encode_state_sort_key(state: AgentState, id: &str) -> Vec<u8> {
-    let s = state.as_str().as_bytes();
-    let mut out = Vec::with_capacity(s.len() + 1 + id.len());
-    out.extend_from_slice(s);
-    out.push(0x1F);
-    out.extend_from_slice(id.as_bytes());
-    out
-}
-
-/// Encode `idx_ord("by_state")` prefix filter for one [`AgentState`].
-pub fn encode_state_prefix(state: AgentState) -> Vec<u8> {
-    let s = state.as_str().as_bytes();
-    let mut out = Vec::with_capacity(s.len() + 1);
-    out.extend_from_slice(s);
-    out.push(0x1F);
-    out
-}
-
-/// Canonical string form of a JSON tag value for deterministic `by_tag` indexing.
-pub fn canonical_tag_value(val: &serde_json::Value) -> String {
-    match val {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Encode `idx_ord("by_tag")` sort key using order-preserving escaping:
-/// `esc(tag_key) || esc(tag_value) || id_bytes`.
-pub fn encode_tag_sort_key(tag_key: &str, tag_value: &str, id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tag_key.len() + tag_value.len() + id.len() + 8);
-    encode_order_preserving(tag_key.as_bytes(), &mut out);
-    encode_order_preserving(tag_value.as_bytes(), &mut out);
-    out.extend_from_slice(id.as_bytes());
-    out
-}
-
-/// Encode `idx_ord("by_tag")` prefix filter for `tag_key` and optional exact `tag_value`.
-pub fn encode_tag_prefix(tag_key: &str, tag_value: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tag_key.len() + tag_value.map_or(0, str::len) + 8);
-    encode_order_preserving(tag_key.as_bytes(), &mut out);
-    if let Some(v) = tag_value {
-        encode_order_preserving(v.as_bytes(), &mut out);
-    }
-    out
-}
-
-/// Build the complete declarative secondary `IndexMutations` emitted atomically alongside `agent/<hex_id>`.
-pub fn build_index_mutations(record: &AgentRecord) -> Result<IndexMutations, RegistryError> {
-    let summary_bytes = serde_json::to_vec(&record.summary())
-        .map_err(|e| RegistryError::Corrupt(format!("summary encode: {e}")))?;
-
-    let mut ordered = Vec::with_capacity(2 + record.tags.len() + record.registrations.len());
-
-    // 1. `by_state`: exactly one entry per agent record for O(log N) list & counts.
-    ordered.push(OrderedIndexEntry {
-        index_id: IDX_BY_STATE.to_owned(),
-        sort_key: encode_state_sort_key(record.state, &record.id),
-        summary: summary_bytes.clone(),
-    });
-
-    // 2. `by_pid`: primary process identity + every distinct active contribution process identity.
-    let mut pids = BTreeSet::new();
-    pids.insert(record.process);
-    for reg in &record.registrations {
-        if reg.state == AgentState::Up {
-            pids.insert(reg.process);
-        }
-    }
-    for proc_id in pids {
-        ordered.push(OrderedIndexEntry {
-            index_id: IDX_BY_PID.to_owned(),
-            sort_key: encode_pid_sort_key(proc_id.pid, proc_id.creation_filetime, &record.id),
-            summary: summary_bytes.clone(),
-        });
-    }
-
-    // 3. `by_tag`: one entry per merged tag key/value (bounded by MAX_TAG_INDEX_ENTRIES).
-    for (k, v) in record.tags.iter().take(MAX_TAG_INDEX_ENTRIES) {
-        let val = canonical_tag_value(v);
-        if val.len() <= MAX_TAG_VAL_BYTES {
-            ordered.push(OrderedIndexEntry {
-                index_id: IDX_BY_TAG.to_owned(),
-                sort_key: encode_tag_sort_key(k, &val, &record.id),
-                summary: summary_bytes.clone(),
-            });
-        }
-    }
-
-    Ok(IndexMutations {
-        ordered,
-        edges: Vec::new(),
-    })
 }
