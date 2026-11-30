@@ -195,21 +195,21 @@ impl AgentRegistryV2 {
             down_basis: None,
         };
 
-        let (next_logical_id, next_harness, final_policy) = resolve_register_policy(
-            &record,
-            &req,
-            kind,
-            reg_id,
-            &new_entry,
-            normalized_harness,
-        )?;
-
-        if let Some(pos) = record
+        // Evaluate policy against the same registration list a write will persist.
+        let position = record
             .registrations
             .iter()
-            .position(|r| r.registration_id == reg_id)
-        {
-            if record.registrations[pos] == new_entry
+            .position(|r| r.registration_id == reg_id);
+        let mut registrations = record.registrations.clone();
+        match position {
+            Some(pos) => registrations[pos] = new_entry,
+            None => registrations.push(new_entry),
+        }
+        let (next_logical_id, next_harness, final_policy) =
+            resolve_register_policy(&record, &req, kind, &registrations, normalized_harness)?;
+
+        if let Some(pos) = position {
+            if record.registrations[pos] == registrations[pos]
                 && fence.map(|g| g.generation) == record.lease_generation
                 && fence.map(|g| g.resource.as_str()) == record.lease_resource.as_deref()
                 && next_logical_id == record.logical_id
@@ -225,15 +225,12 @@ impl AgentRegistryV2 {
                     });
                 }
             }
-            record.registrations[pos] = new_entry;
-        } else {
-            if record.registrations.len() >= MAX_REGISTRATIONS_PER_AGENT {
-                return Err(RegistryError::Capacity(format!(
-                    "registration count exceeds {MAX_REGISTRATIONS_PER_AGENT}"
-                )));
-            }
-            record.registrations.push(new_entry);
+        } else if record.registrations.len() >= MAX_REGISTRATIONS_PER_AGENT {
+            return Err(RegistryError::Capacity(format!(
+                "registration count exceeds {MAX_REGISTRATIONS_PER_AGENT}"
+            )));
         }
+        record.registrations = registrations;
 
         let has_live_host = record
             .registrations

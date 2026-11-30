@@ -244,6 +244,97 @@ async fn atomic_register_transition_cas_and_host_supersession() {
 }
 
 #[tokio::test]
+async fn registration_retry_and_replay_preserve_the_exact_trace() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let mut live = reg.subscribe(0, 0).await.unwrap();
+    let start_seq = live.last_seq();
+    let epoch = live.epoch();
+    let process = ProcessIdentity::new(7101, 7102);
+    let id = "trace-agent";
+
+    let invalid = RegisterRequest::new("trace\0agent", ProcessIdentity::new(0, 0));
+    assert!(matches!(
+        reg.register_host(invalid).await,
+        Err(RegistryError::InvalidArgument(message)) if message.starts_with("agent id")
+    ));
+    assert!(matches!(
+        reg.register_host(RegisterRequest::new(id, ProcessIdentity::new(0, 0)))
+            .await,
+        Err(RegistryError::ProcessUnknown(_))
+    ));
+
+    let launcher = reg
+        .register_launcher(RegisterRequest::new(id, process))
+        .await
+        .unwrap();
+    let mut request = RegisterRequest::new(id, process);
+    request.registration_id = Some("primary".into());
+    let first = reg.register_host(request.clone()).await.unwrap();
+    assert_eq!(reg.register_host(request.clone()).await.unwrap(), first);
+
+    let mut malformed = request.clone();
+    malformed.registration_id = Some("primary\0".into());
+    malformed.expected_revision = Some(launcher.record.revision);
+    assert!(matches!(
+        reg.register_host(malformed).await,
+        Err(RegistryError::InvalidArgument(message)) if message.starts_with("registration_id")
+    ));
+    let mut stale = request.clone();
+    stale.expected_revision = Some(launcher.record.revision);
+    assert!(matches!(
+        reg.register_host(stale).await,
+        Err(RegistryError::Conflict(message)) if message.starts_with("expected revision")
+    ));
+
+    request.tags.insert("variant".into(), json!("changed"));
+    let changed = reg.register_host(request).await.unwrap();
+    assert_eq!(changed.record.generation, first.record.generation);
+    assert_eq!(changed.record.registrations.len(), 2);
+    assert_eq!(changed.record.tags.get("variant"), Some(&json!("changed")));
+    assert_eq!(changed.record.process, process);
+    assert!(reg.get("Trace-agent").await.unwrap().is_none());
+    let other_scope = AgentRegistryV2::new(reg.client().clone(), "other-test-scope");
+    assert!(other_scope.get(id).await.unwrap().is_none());
+
+    assert_eq!(
+        reg.client().health().await.unwrap().latest_seq,
+        start_seq + 3
+    );
+    let mut replay = reg.subscribe(epoch, start_seq).await.unwrap();
+    for (offset, (written, event_kind, state)) in [
+        (&launcher, EventKind::LauncherPending, AgentState::Pending),
+        (&first, EventKind::AgentUp, AgentState::Up),
+        (&changed, EventKind::AgentUp, AgentState::Up),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = timeout(Duration::from_secs(2), live.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let replayed = timeout(Duration::from_secs(2), replay.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let revision = offset as u64 + 1;
+        assert_eq!(event.seq, start_seq + revision);
+        assert_eq!(event.kind, SignalKind::Put);
+        assert_eq!(event.agent_id, id);
+        assert_eq!(event.kv_version, written.kv_version);
+        assert_eq!(event.record_hint.as_ref(), Some(&written.record));
+        assert_eq!(written.record.last_event, event_kind);
+        assert_eq!(written.record.state, state);
+        assert_eq!(written.record.revision, revision);
+        assert_eq!(replayed, event);
+    }
+    assert_eq!(reg.get(id).await.unwrap(), Some(changed));
+}
+
+#[tokio::test]
 async fn ordered_indexes_by_pid_by_state_by_tag_pagination_and_retraction() {
     let env = TestEnv::start().await;
     let reg = &env.registry;
