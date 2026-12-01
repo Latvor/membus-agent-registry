@@ -118,6 +118,48 @@ impl SharedRouter {
             .insert(identity);
         Ok(true)
     }
+
+    fn attach_or_check_capacity(
+        &mut self,
+        agent_id: &str,
+        identity: ProcessIdentity,
+        config: &WatcherConfig,
+    ) -> Result<bool, RegistryError> {
+        if self.shutdown {
+            return Err(RegistryError::Conflict(
+                "process watcher is shutting down".to_owned(),
+            ));
+        }
+        if self.attach_existing(identity, agent_id, config.max_agents_per_process)? {
+            return Ok(true);
+        }
+        if self.by_identity.len() >= config.max_watched_processes {
+            return Err(RegistryError::Capacity(format!(
+                "watched process limit {} reached",
+                config.max_watched_processes
+            )));
+        }
+        Ok(false)
+    }
+
+    fn detach_exited(&mut self, shard_idx: usize, identity: ProcessIdentity) -> Vec<String> {
+        // Only decrement the shard count if unwatch did not already remove this identity.
+        let Some((_, agents)) = self.by_identity.remove(&identity) else {
+            return Vec::new();
+        };
+        if let Some(shard) = self.shards.get_mut(shard_idx) {
+            shard.count = shard.count.saturating_sub(1);
+        }
+        for id in &agents {
+            if let Some(identities) = self.by_agent.get_mut(id) {
+                identities.remove(&identity);
+                if identities.is_empty() {
+                    self.by_agent.remove(id);
+                }
+            }
+        }
+        agents.into_iter().collect()
+    }
 }
 
 /// Event-driven OS kernel process watcher wired directly to [`AgentRegistryV2`].
@@ -230,26 +272,8 @@ impl ProcessWatcher {
             ));
         }
 
-        // Fast path: already watching this exact identity? Share the handle.
-        {
-            let mut router = self
-                .router
-                .lock()
-                .map_err(|_| RegistryError::Conflict("watcher lock poisoned".to_owned()))?;
-            if router.shutdown {
-                return Err(RegistryError::Conflict(
-                    "process watcher is shutting down".to_owned(),
-                ));
-            }
-            if router.attach_existing(identity, agent_id, self.config.max_agents_per_process)? {
-                return Ok(());
-            }
-            if router.by_identity.len() >= self.config.max_watched_processes {
-                return Err(RegistryError::Capacity(format!(
-                    "watched process limit {} reached",
-                    self.config.max_watched_processes
-                )));
-            }
+        if self.attach_if_watched(agent_id, identity)? {
+            return Ok(());
         }
 
         // Open OS handle outside the router lock to avoid holding mutex across syscalls.
@@ -259,7 +283,11 @@ impl ProcessWatcher {
                 return self.dispatch_exit(identity, agent_id, DownBasis::KernelProcessAbsent);
             }
             Err(OpenProcessError::CreationMismatch { .. }) => {
-                return self.dispatch_exit(identity, agent_id, DownBasis::KernelCreationTimeMismatch);
+                return self.dispatch_exit(
+                    identity,
+                    agent_id,
+                    DownBasis::KernelCreationTimeMismatch,
+                );
             }
             Err(OpenProcessError::Inaccessible(err)) => {
                 return Err(RegistryError::ProcessUnknown(format!(
@@ -287,38 +315,51 @@ impl ProcessWatcher {
             }
         }
 
-        // Re-acquire router lock and assign the handle to a shard with capacity < 63.
+        self.attach_open_handle(agent_id, identity, handle)
+    }
+
+    fn attach_if_watched(
+        &self,
+        agent_id: &str,
+        identity: ProcessIdentity,
+    ) -> Result<bool, RegistryError> {
         let mut router = self
             .router
             .lock()
             .map_err(|_| RegistryError::Conflict("watcher lock poisoned".to_owned()))?;
-        if router.shutdown {
-            drop(handle);
-            self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-            return Err(RegistryError::Conflict(
-                "process watcher is shutting down".to_owned(),
-            ));
-        }
+        router.attach_or_check_capacity(agent_id, identity, &self.config)
+    }
 
-        // Re-check race where another thread added the same identity concurrently.
-        match router.attach_existing(identity, agent_id, self.config.max_agents_per_process) {
-            Ok(false) => {}
+    fn attach_open_handle(
+        &self,
+        agent_id: &str,
+        identity: ProcessIdentity,
+        handle: ProcessHandle,
+    ) -> Result<(), RegistryError> {
+        let mut router = self
+            .router
+            .lock()
+            .map_err(|_| RegistryError::Conflict("watcher lock poisoned".to_owned()))?;
+
+        // A concurrent watch may have added this identity while the handle was opened.
+        match router.attach_or_check_capacity(agent_id, identity, &self.config) {
+            Ok(false) => self.enqueue_new_watch(&mut router, agent_id, identity, handle),
             result => {
                 drop(handle);
                 self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-                return result.map(|_| ());
+                result.map(|_| ())
             }
         }
+    }
 
-        if router.by_identity.len() >= self.config.max_watched_processes {
-            drop(handle);
-            self.counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-            return Err(RegistryError::Capacity(format!(
-                "watched process limit {} reached",
-                self.config.max_watched_processes
-            )));
-        }
-
+    // The caller holds the router lock through shard creation, enqueue, and both map updates.
+    fn enqueue_new_watch(
+        &self,
+        router: &mut SharedRouter,
+        agent_id: &str,
+        identity: ProcessIdentity,
+        handle: ProcessHandle,
+    ) -> Result<(), RegistryError> {
         let shard_idx = match router
             .shards
             .iter()
@@ -556,35 +597,9 @@ fn run_shard_loop(
         if shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        // Drain pending commands first.
-        let mut should_exit = false;
-        if let Ok(mut q) = cmds.lock() {
-            while let Some(cmd) = q.pop_front() {
-                match cmd {
-                    ShardCmd::Add { handle } => {
-                        if handles.iter().any(|h| h.identity() == handle.identity())
-                            || handles.len() >= MAX_PROCESSES_PER_SHARD
-                        {
-                            drop(handle);
-                            counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            handles.push(handle);
-                        }
-                    }
-                    ShardCmd::Remove { identity } => {
-                        if let Some(pos) = handles.iter().position(|h| h.identity() == identity) {
-                            let removed = handles.swap_remove(pos);
-                            drop(removed);
-                            counters.closed_handles.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    ShardCmd::Shutdown => {
-                        should_exit = true;
-                    }
-                }
-            }
-        }
-        if should_exit || shutdown_flag.load(Ordering::Acquire) {
+        if drain_shard_commands(&cmds, &mut handles, &counters)
+            || shutdown_flag.load(Ordering::Acquire)
+        {
             break;
         }
 
@@ -605,55 +620,21 @@ fn run_shard_loop(
                     let Ok(mut r) = router.lock() else {
                         break;
                     };
-                    // Only decrement `shard.count` when `by_identity` actually owned `identity`
-                    // (prevents double-decrement if `unwatch_agent` raced ahead of kernel exit).
-                    let removed = r.by_identity.remove(&identity);
-                    if let Some((_, agents)) = removed {
-                        if let Some(s) = r.shards.get_mut(shard_idx) {
-                            s.count = s.count.saturating_sub(1);
-                        }
-                        for id in &agents {
-                            if let Some(set) = r.by_agent.get_mut(id) {
-                                set.remove(&identity);
-                                if set.is_empty() {
-                                    r.by_agent.remove(id);
-                                }
-                            }
-                        }
-                        agents.into_iter().collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    }
+                    r.detach_exited(shard_idx, identity)
                 };
 
-                if !agent_ids.is_empty() {
-                    // Shutdown-aware bounded send prevents Drop/shutdown deadlock on a full channel.
-                    let mut pending = Some(ExitNotice {
-                        identity,
-                        agent_ids,
-                        basis: DownBasis::KernelWaitExactIdentity,
-                    });
-                    let mut channel_closed = false;
-                    while let Some(notice) = pending.take() {
-                        if shutdown_flag.load(Ordering::Acquire) {
-                            channel_closed = true;
-                            break;
-                        }
-                        match exit_tx.try_send(notice) {
-                            Ok(()) => break,
-                            Err(mpsc::error::TrySendError::Full(returned)) => {
-                                pending = Some(returned);
-                                thread::sleep(std::time::Duration::from_millis(5));
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                channel_closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if channel_closed {
-                        break;
-                    }
+                if !agent_ids.is_empty()
+                    && !send_exit_notice(
+                        &exit_tx,
+                        &shutdown_flag,
+                        ExitNotice {
+                            identity,
+                            agent_ids,
+                            basis: DownBasis::KernelWaitExactIdentity,
+                        },
+                    )
+                {
+                    break;
                 }
             }
             Err(_) => {
@@ -672,5 +653,62 @@ fn run_shard_loop(
         counters
             .closed_handles
             .fetch_add(remaining, Ordering::Relaxed);
+    }
+}
+
+// Apply queued commands in order before the next kernel wait.
+fn drain_shard_commands(
+    cmds: &Mutex<VecDeque<ShardCmd>>,
+    handles: &mut Vec<ProcessHandle>,
+    counters: &Counters,
+) -> bool {
+    let mut should_exit = false;
+    if let Ok(mut q) = cmds.lock() {
+        while let Some(cmd) = q.pop_front() {
+            match cmd {
+                ShardCmd::Add { handle } => {
+                    if handles.iter().any(|h| h.identity() == handle.identity())
+                        || handles.len() >= MAX_PROCESSES_PER_SHARD
+                    {
+                        drop(handle);
+                        counters.closed_handles.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        handles.push(handle);
+                    }
+                }
+                ShardCmd::Remove { identity } => {
+                    if let Some(pos) = handles.iter().position(|h| h.identity() == identity) {
+                        let removed = handles.swap_remove(pos);
+                        drop(removed);
+                        counters.closed_handles.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ShardCmd::Shutdown => {
+                    should_exit = true;
+                }
+            }
+        }
+    }
+    should_exit
+}
+
+// A full publication queue must not keep shutdown blocked on this shard.
+fn send_exit_notice(
+    exit_tx: &mpsc::Sender<ExitNotice>,
+    shutdown_flag: &AtomicBool,
+    mut notice: ExitNotice,
+) -> bool {
+    loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match exit_tx.try_send(notice) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                notice = returned;
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
     }
 }
