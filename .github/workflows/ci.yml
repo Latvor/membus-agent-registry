@@ -333,7 +333,8 @@ jobs:
         run: cargo install --git https://github.com/nestharus/semantic-profiler.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root "$env:RUNNER_TEMP/semantic-profiler"
 
       - name: Check live semantic budgets
-        shell: pwsh
+        # The default PowerShell -Command wrapper maps script exit 2 to 1.
+        shell: pwsh -NoProfile -NonInteractive -File {0}
         run: |
           & "$env:RUNNER_TEMP/semantic-profiler/bin/semantic-profiler.exe" check . --require-profile --base semantic-baseline.json --window 100
           exit $LASTEXITCODE

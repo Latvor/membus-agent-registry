@@ -66,8 +66,7 @@ This repository tracks architectural layer boundaries, hotspot scores, circular 
 CI runs the pinned profiler against the current checkout and uses
 `semantic-baseline.json` for comparison. It fetches full Git history so the check
 can use up to 100 commits reachable from the checked-out `HEAD`. To reproduce it
-in PowerShell, use the same commit and a non-shallow clone at the revision under
-test.
+in PowerShell, use a fresh, non-shallow clone at the revision under test.
 
 ```powershell
 $profilerRoot = Join-Path $env:TEMP semantic-profiler
