@@ -1,8 +1,9 @@
 //! Pure registration headless-policy resolution helper for `AgentRegistryV2`.
 
 use crate::types::{
-    evaluate_record_headless_policy, is_headless_prohibited_harness, AgentRecord, AgentState,
-    HeadlessPolicy, RegisterRequest, RegistrationEntry, RegistrationKind, RegistryError,
+    evaluate_headless_policy, evaluate_record_headless_policy, is_headless_prohibited_harness,
+    AgentRecord, AgentState, HeadlessPolicy, RegisterRequest, RegistrationEntry, RegistrationKind,
+    RegistryError, HEADLESS_POLICY_VERSION,
 };
 
 pub(super) fn resolve_register_policy(
@@ -12,7 +13,17 @@ pub(super) fn resolve_register_policy(
     registrations: &[RegistrationEntry],
     normalized_harness: Option<String>,
 ) -> Result<(Option<String>, Option<String>, HeadlessPolicy), RegistryError> {
-    let existing_has_up = record.registrations.iter().any(|r| r.state == AgentState::Up);
+    if record.headless_policy_version > HEADLESS_POLICY_VERSION {
+        return Err(RegistryError::Conflict(format!(
+            "cannot downgrade headless policy version {}",
+            record.headless_policy_version
+        )));
+    }
+
+    let existing_has_up = record
+        .registrations
+        .iter()
+        .any(|r| r.state == AgentState::Up);
     if existing_has_up
         && record
             .canonical_harness
@@ -51,13 +62,27 @@ pub(super) fn resolve_register_policy(
     };
 
     let merged_tags_preview = AgentRecord::merged_tags(registrations);
-    let final_policy = evaluate_record_headless_policy(
-        req.headless_capable,
+    let mut final_policy = evaluate_record_headless_policy(
+        true,
         next_harness.as_deref(),
         next_codec_preview,
         &merged_tags_preview,
         registrations,
     );
+    if final_policy.headless_capable
+        && record
+            .registrations
+            .iter()
+            .filter(|entry| entry.state == AgentState::Up)
+            .any(|entry| {
+                !evaluate_headless_policy(true, None, entry.codec_id.as_deref(), &entry.tags)
+                    .headless_capable
+            })
+    {
+        return Err(RegistryError::InvalidArgument(
+            "cannot remove headless prohibition from an active registration".to_owned(),
+        ));
+    }
     if req.headless_capable && !final_policy.headless_capable {
         return Err(RegistryError::InvalidArgument(format!(
             "headless execution is prohibited: {}",
@@ -66,5 +91,6 @@ pub(super) fn resolve_register_policy(
                 .unwrap_or_else(|| "headless_prohibited_harness".to_owned())
         )));
     }
+    final_policy.headless_capable &= req.headless_capable;
     Ok((next_logical_id, next_harness, final_policy))
 }

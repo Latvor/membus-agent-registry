@@ -6,7 +6,13 @@ use membus::{MembusError, SignalKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod headless_eligibility;
 mod keys;
+
+use headless_eligibility::prohibited_tag;
+pub use headless_eligibility::{
+    canonicalize_harness, is_headless_prohibited_harness, HEADLESS_POLICY_VERSION,
+};
 
 pub use keys::{
     agent_key, build_index_mutations, canonical_tag_value, decode_agent_id, encode_pid_prefix,
@@ -17,9 +23,6 @@ pub use keys::{
 
 /// Protocol version recorded in persisted [`AgentRecord`] values.
 pub const PROTOCOL_VERSION: &str = "membus.agent-registry/2";
-
-/// Version of the fail-closed headless eligibility policy enforced on [`AgentRecord`].
-pub const HEADLESS_POLICY_VERSION: u32 = 1;
 
 /// Maximum UTF-8 byte length of a canonical harness identifier.
 pub const MAX_HARNESS_BYTES: usize = 128;
@@ -68,21 +71,6 @@ const fn default_headless_policy_version() -> u32 {
     HEADLESS_POLICY_VERSION
 }
 
-/// Tag keys inspected (case-insensitively) when enforcing fail-closed headless prohibition.
-const HARNESS_POLICY_TAG_KEYS: [&str; 11] = [
-    "harness",
-    "canonical_harness",
-    "backend",
-    "provider",
-    "runtime",
-    "agent_family",
-    "cli",
-    "model",
-    "agent",
-    "wrapper",
-    "command",
-];
-
 /// Versioned result of evaluating fail-closed headless eligibility for an agent record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,129 +81,46 @@ pub struct HeadlessPolicy {
     pub denied_reason: Option<String>,
 }
 
-/// Canonicalize a raw harness / CLI / backend string for policy evaluation.
-///
-/// Strips directory prefixes (`/` and `\`), trims whitespace, lowercases ASCII,
-/// removes common executable suffixes (`.exe`, `.cmd`, `.bat`, `.ps1`, `.sh`),
-/// and normalizes `_` and whitespace to `-`.
-pub fn canonicalize_harness(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .to_ascii_lowercase();
-    let stripped = [".exe", ".cmd", ".bat", ".ps1", ".sh"]
-        .iter()
-        .find_map(|ext| base.strip_suffix(ext))
-        .unwrap_or(&base);
-    let mut out = String::with_capacity(stripped.len());
-    let mut prev_dash = false;
-    for ch in stripped.chars() {
-        let mapped = if ch == '_' || ch.is_whitespace() {
-            '-'
-        } else {
-            ch
-        };
-        if mapped == '-' {
-            if !prev_dash && !out.is_empty() {
-                out.push('-');
-                prev_dash = true;
-            }
-        } else {
-            out.push(mapped);
-            prev_dash = false;
-        }
+fn headless_opt_in(requested: bool) -> HeadlessPolicy {
+    HeadlessPolicy {
+        policy_version: HEADLESS_POLICY_VERSION,
+        headless_capable: requested,
+        denied_reason: (!requested).then(|| "headless_not_enabled".to_owned()),
     }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    // Preserve prohibition signal if a parent path component named a prohibited harness
-    // (e.g., `/opt/geminicli/run.sh` -> never erase into benign `"run"`).
-    if is_headless_prohibited_harness(raw) && !is_headless_prohibited_harness(&out) {
-        let full_compact: String = raw
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
-        if full_compact.contains("antigravity") {
-            return "antigravity".to_owned();
-        }
-        if full_compact.contains("gemini") {
-            return "gemini".to_owned();
-        }
-        return "agy".to_owned();
-    }
-    out
 }
 
-/// Returns `true` when `raw` names a harness/provider prohibited from headless execution.
-pub fn is_headless_prohibited_harness(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    let full_compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if full_compact.contains("gemini") || full_compact.contains("antigravity") {
-        return true;
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|seg| !seg.is_empty())
-        .any(|seg| seg == "agy" || seg.contains("gemini") || seg.contains("antigravity"))
-}
-
-/// Evaluate the versioned fail-closed [`HeadlessPolicy`] across harness, codec, and tags.
-///
-/// Any prohibited harness token in `canonical_harness`, `codec_id`, or harness-related
-/// tag values (matched case-insensitively) unconditionally forces `headless_capable = false`.
+/// Evaluate Node eligibility for the identity fields carried by a Registry contribution.
 pub fn evaluate_headless_policy(
     requested_headless: bool,
     canonical_harness: Option<&str>,
     codec_id: Option<&str>,
     tags: &BTreeMap<String, serde_json::Value>,
 ) -> HeadlessPolicy {
-    if let Some(h) = canonical_harness {
-        if is_headless_prohibited_harness(h) {
-            return HeadlessPolicy {
-                policy_version: HEADLESS_POLICY_VERSION,
-                headless_capable: false,
-                denied_reason: Some(format!("headless_prohibited_harness:{h}")),
-            };
-        }
-    }
-    if let Some(c) = codec_id {
-        if is_headless_prohibited_harness(c) {
-            return HeadlessPolicy {
-                policy_version: HEADLESS_POLICY_VERSION,
-                headless_capable: false,
-                denied_reason: Some(format!("headless_prohibited_codec:{c}")),
-            };
-        }
-    }
-    for (k, val) in tags {
-        let low_k = k.to_ascii_lowercase();
-        if HARNESS_POLICY_TAG_KEYS.contains(&low_k.as_str()) {
-            let s = canonical_tag_value(val);
-            if is_headless_prohibited_harness(&s) {
-                return HeadlessPolicy {
-                    policy_version: HEADLESS_POLICY_VERSION,
-                    headless_capable: false,
-                    denied_reason: Some(format!("headless_prohibited_tag:{k}={s}")),
-                };
-            }
-        }
-    }
-    HeadlessPolicy {
-        policy_version: HEADLESS_POLICY_VERSION,
-        headless_capable: requested_headless,
-        denied_reason: None,
+    let reason = [("harness", canonical_harness), ("codec", codec_id)]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .find(|(_, value)| is_headless_prohibited_harness(value))
+        .map(|(field, value)| {
+            format!(
+                "headless_prohibited_{field}:{}",
+                canonicalize_harness(value)
+            )
+        })
+        .or_else(|| {
+            prohibited_tag(tags)
+                .map(|(key, signal)| format!("headless_prohibited_tag:{key}={signal}"))
+        });
+    match reason {
+        Some(reason) => HeadlessPolicy {
+            policy_version: HEADLESS_POLICY_VERSION,
+            headless_capable: false,
+            denied_reason: Some(reason),
+        },
+        None => headless_opt_in(requested_headless),
     }
 }
 
-/// Evaluate [`HeadlessPolicy`] across top-level fields AND every active registration entry,
-/// preventing multi-registration shadowing of a prohibited harness or codec.
+/// Evaluate Node eligibility across the composed record and each active contribution.
 pub fn evaluate_record_headless_policy(
     requested_headless: bool,
     canonical_harness: Option<&str>,
@@ -223,22 +128,20 @@ pub fn evaluate_record_headless_policy(
     tags: &BTreeMap<String, serde_json::Value>,
     registrations: &[RegistrationEntry],
 ) -> HeadlessPolicy {
-    let top = evaluate_headless_policy(requested_headless, canonical_harness, codec_id, tags);
-    if top.denied_reason.is_some() {
+    let top = evaluate_headless_policy(true, canonical_harness, codec_id, tags);
+    if !top.headless_capable {
         return top;
     }
-    for entry in registrations.iter().filter(|r| r.state == AgentState::Up) {
-        let entry_policy = evaluate_headless_policy(
-            requested_headless,
-            None,
-            entry.codec_id.as_deref(),
-            &entry.tags,
-        );
-        if entry_policy.denied_reason.is_some() {
-            return entry_policy;
+    for entry in registrations
+        .iter()
+        .filter(|entry| entry.state == AgentState::Up)
+    {
+        let policy = evaluate_headless_policy(true, None, entry.codec_id.as_deref(), &entry.tags);
+        if !policy.headless_capable {
+            return policy;
         }
     }
-    top
+    headless_opt_in(requested_headless)
 }
 
 /// Default membus namespace used by [`crate::AgentRegistryV2`].
@@ -545,6 +448,12 @@ impl AgentRecord {
             ));
         }
         if self.headless_capable {
+            if self.headless_policy_version != HEADLESS_POLICY_VERSION {
+                return Err(RegistryError::Corrupt(format!(
+                    "unsupported headless policy version {}",
+                    self.headless_policy_version
+                )));
+            }
             let policy = evaluate_record_headless_policy(
                 true,
                 self.canonical_harness.as_deref(),

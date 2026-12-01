@@ -1325,6 +1325,14 @@ async fn fail_closed_headless_policy_and_backward_compatible_record_schema() {
     );
     decoded.validate("legacy-agent").expect("valid legacy record");
 
+    decoded.headless_capable = true;
+    decoded.headless_policy_version = 0;
+    assert!(matches!(
+        decoded.validate("legacy-agent"),
+        Err(RegistryError::Corrupt(_))
+    ));
+    decoded.headless_policy_version = membus_agent_registry::HEADLESS_POLICY_VERSION;
+
     // Tampered record with prohibited harness + headless_capable=true is rejected by validate().
     decoded.canonical_harness = Some("antigravity".to_owned());
     decoded.headless_capable = true;
@@ -1332,4 +1340,205 @@ async fn fail_closed_headless_policy_and_backward_compatible_record_schema() {
         decoded.validate("legacy-agent"),
         Err(RegistryError::Corrupt(_))
     ));
+}
+
+#[tokio::test]
+async fn node_eligibility_vectors_match_registry_registration() {
+    use membus_agent_registry::{canonicalize_harness, evaluate_headless_policy};
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/headless_eligibility_vectors_v1.json"
+    ))
+    .expect("valid Node conformance vectors");
+    assert_eq!(fixture["edition"], 1);
+    let rules: serde_json::Value =
+        serde_json::from_str(include_str!("../src/types/headless_eligibility_v1.json"))
+            .expect("valid Node definition");
+    assert_eq!(fixture["edition"], rules["edition"]);
+    assert_eq!(
+        rules["policy_version"],
+        membus_agent_registry::HEADLESS_POLICY_VERSION
+    );
+
+    let normalization = fixture["normalization"]
+        .as_array()
+        .expect("normalization vectors");
+    for row in normalization {
+        let raw = row[0].as_str().expect("normalization input");
+        let expected = row[1].as_str().expect("normalization output");
+        assert_eq!(canonicalize_harness(raw), expected, "{raw}");
+    }
+
+    let env = TestEnv::start().await;
+    let process = current_process_identity().expect("current process");
+    let mut represented = 0;
+    let mut execution_only = Vec::new();
+    for row in fixture["decisions"].as_array().expect("decision vectors") {
+        let id = row["id"].as_str().expect("fixture id");
+        let input = row["input"].as_object().expect("fixture input");
+        if ["executable_path", "args", "working_dir"]
+            .iter()
+            .any(|key| input.contains_key(*key))
+        {
+            execution_only.push(id);
+            continue;
+        }
+        assert!(
+            input.keys().all(|key| matches!(
+                key.as_str(),
+                "canonical_harness" | "codec_id" | "tags" | "requested_headless"
+            )),
+            "{id}: unknown Node input"
+        );
+        let expected = row["capable"].as_bool().expect("expected capability");
+        let mut request = RegisterRequest::new(format!("node-vector-{id}"), process);
+        request.canonical_harness = row["input"]["canonical_harness"]
+            .as_str()
+            .map(str::to_owned);
+        request.codec_id = row["input"]["codec_id"].as_str().map(str::to_owned);
+        request.headless_capable = row["input"]["requested_headless"]
+            .as_bool()
+            .unwrap_or(false);
+        if let Some(tags) = row["input"]["tags"].as_object() {
+            request
+                .tags
+                .extend(tags.iter().map(|(key, value)| (key.clone(), value.clone())));
+        }
+        let result = evaluate_headless_policy(
+            request.headless_capable,
+            request.canonical_harness.as_deref(),
+            request.codec_id.as_deref(),
+            &request.tags,
+        );
+        assert_eq!(result.headless_capable, expected, "{id}");
+        let is_denied = request.headless_capable && !expected;
+        let agent_id = request.id.clone();
+        let result = env.registry.register_host(request).await;
+        if is_denied {
+            assert!(
+                matches!(result, Err(RegistryError::InvalidArgument(_))),
+                "{id}: {result:?}"
+            );
+            assert!(env.registry.get(&agent_id).await.unwrap().is_none(), "{id}");
+        } else {
+            assert_eq!(result.unwrap().record.headless_capable, expected, "{id}");
+        }
+        represented += 1;
+    }
+    assert_eq!(normalization.len(), 7);
+    assert_eq!(represented, 12);
+    assert_eq!(
+        execution_only,
+        [
+            "portable-executable",
+            "portable-option-path",
+            "portable-working-dir",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn active_registration_cannot_erase_headless_prohibition() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let process = current_process_identity().expect("current process");
+    for (id, codec, tags) in [
+        (
+            "prohibited-codec",
+            Some("portable/AGY/runner"),
+            BTreeMap::new(),
+        ),
+        (
+            "prohibited-nested-tag",
+            None,
+            BTreeMap::from([("custom".to_owned(), json!({"AgY": true}))]),
+        ),
+    ] {
+        let mut inbound = RegisterRequest::new(id, process);
+        inbound.codec_id = codec.map(str::to_owned);
+        inbound.tags = tags;
+        let baseline = reg
+            .register_host(inbound)
+            .await
+            .expect("inbound registration");
+        assert!(!baseline.record.headless_capable);
+
+        let mut overwrite = RegisterRequest::new(id, process);
+        overwrite.codec_id = Some("eligible-codec".to_owned());
+        overwrite.expected_revision = Some(baseline.record.revision);
+        overwrite.expected_kv_version = Some(baseline.kv_version);
+        for opt_in in [true, false] {
+            overwrite.headless_capable = opt_in;
+            assert!(matches!(
+                reg.register_host(overwrite.clone()).await,
+                Err(RegistryError::InvalidArgument(_))
+            ));
+            assert_eq!(
+                reg.get(id).await.unwrap().unwrap().kv_version,
+                baseline.kv_version
+            );
+        }
+
+        let down = reg
+            .unregister(UnregisterRequest::new(id, process))
+            .await
+            .unwrap();
+        overwrite.expected_revision = Some(down.record.revision);
+        overwrite.expected_kv_version = Some(down.kv_version);
+        overwrite.headless_capable = true;
+        let reactivated = reg.register_host(overwrite).await.unwrap();
+        assert!(reactivated.record.headless_capable);
+    }
+}
+
+#[tokio::test]
+async fn eligibility_update_preserves_exact_identity_and_host_cas() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let process = current_process_identity().expect("current process");
+    let id = "host-eligibility-cas";
+    let mut initial = RegisterRequest::new(id, process);
+    initial.canonical_harness = Some("Codex".to_owned());
+    let baseline = reg.register_host(initial).await.unwrap();
+
+    let wrong = ProcessIdentity::new(process.pid, process.creation_filetime + 1);
+    let mut replacement = RegisterRequest::new(id, wrong);
+    replacement.headless_capable = true;
+    assert!(matches!(
+        reg.register_host(replacement).await,
+        Err(RegistryError::Conflict(_))
+    ));
+    assert!(reg
+        .publish_kernel_down(id, wrong, DownBasis::KernelWaitExactIdentity)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        reg.get(id).await.unwrap().unwrap().kv_version,
+        baseline.kv_version
+    );
+
+    let mut left = RegisterRequest::new(id, process);
+    left.expected_kv_version = Some(baseline.kv_version);
+    left.expected_revision = Some(baseline.record.revision);
+    left.headless_capable = true;
+    left.canonical_harness = Some("Codex_CLI".to_owned());
+    let mut right = left.clone();
+    right.canonical_harness = Some("Claude_Code".to_owned());
+    let (left, right) = tokio::join!(reg.register_host(left), reg.register_host(right));
+    let winner = match (left, right) {
+        (Ok(winner), Err(RegistryError::Conflict(_)))
+        | (Err(RegistryError::Conflict(_)), Ok(winner)) => winner,
+        other => panic!("expected one accepted update and one conflict: {other:?}"),
+    };
+    let saved = reg.get(id).await.unwrap().unwrap();
+    assert_eq!(saved.kv_version, winner.kv_version);
+    assert_eq!(saved.record.revision, baseline.record.revision + 1);
+    assert_eq!(saved.record.generation, baseline.record.generation);
+    assert_eq!(saved.record.process, process);
+    assert_eq!(
+        saved.record.canonical_harness,
+        winner.record.canonical_harness
+    );
+    assert!(saved.record.headless_capable);
 }

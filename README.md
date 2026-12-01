@@ -52,6 +52,23 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - `tests/v2_integration.rs` — self-contained integration suite against an
   ephemeral in-process `membus` v2 server.
 
+## Headless eligibility
+
+Registry consumes the managed-ai-node portable policy for the identity fields
+on a registration. The bundled definition and conformance vectors are exact
+copies from Node commit `080e1bec38b060b9c2c2ed0ac0efb37389109a29`:
+
+- `src/types/headless_eligibility_v1.json` has SHA-256
+  `7889b31c277322bc15e84197d88d981a2097bc3fbef820248fe91a9fdc4bece6`.
+- `tests/fixtures/headless_eligibility_vectors_v1.json` has SHA-256
+  `1f3653ed463586aba2143f8ed82c3b0201adc8185bb2326d29bbbafc77a095a0`.
+
+Update both copies from a published Node edition and run the conformance tests.
+Node evaluates executable paths, arguments, and working directories at execution.
+Registry checks the composed record and its active contributions before writing
+the lifecycle record.
+
+
 ## Verification
 
 ```sh
