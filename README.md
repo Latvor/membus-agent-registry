@@ -63,10 +63,11 @@ cargo test --locked --no-fail-fast
 
 This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/nestharus/semantic-profiler) via `semantic-profile.json` and `semantic-baseline.json`.
 
-CI runs the pinned profiler against the current checkout and uses
-`semantic-baseline.json` for comparison. It fetches full Git history so the check
-can use up to 100 commits reachable from the checked-out `HEAD`. To reproduce it
-in PowerShell, use a fresh, non-shallow clone at the revision under test.
+The live semantic-budget job runs independently of the test suite. It checks
+the current checkout with the pinned profiler and uses `semantic-baseline.json`
+for comparison. It fetches full history so the check can use up to 100 commits
+reachable from the checked-out `HEAD`. To reproduce it in PowerShell, use a
+fresh, non-shallow clone at the revision under test.
 
 ```powershell
 $profilerRoot = Join-Path $env:TEMP semantic-profiler
