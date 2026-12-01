@@ -6,9 +6,12 @@ use membus::{MembusError, SignalKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod compute;
 mod headless_eligibility;
 mod keys;
 
+pub(crate) use compute::validate_compute_references;
+pub use compute::{CallerExitCustody, ComputeContinuation, ComputeTaskRef};
 use headless_eligibility::prohibited_tag;
 pub use headless_eligibility::{
     canonicalize_harness, is_headless_prohibited_harness, HEADLESS_POLICY_VERSION,
@@ -360,6 +363,12 @@ pub struct RegistrationEntry {
     pub tags: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_basis: Option<DownBasis>,
+    /// Accepted submission and its follow-up task, retained on a down contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_continuation: Option<ComputeContinuation>,
+    /// Token-free reference to the original admission's retained custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_exit_custody: Option<CallerExitCustody>,
 }
 
 /// Primary persisted agent lifecycle record stored at `agent/<hex_id>` in `CF_KV`.
@@ -446,6 +455,15 @@ impl AgentRecord {
             return Err(RegistryError::Corrupt(
                 "invalid registration entry count".to_owned(),
             ));
+        }
+        for entry in &self.registrations {
+            validate_compute_references(
+                entry.compute_continuation.as_ref(),
+                entry.caller_exit_custody.as_ref(),
+            )
+            .map_err(|field| {
+                RegistryError::Corrupt(format!("invalid compute reference: {field}"))
+            })?;
         }
         if self.headless_capable {
             if self.headless_policy_version != HEADLESS_POLICY_VERSION {
@@ -551,6 +569,12 @@ pub struct RegisterRequest {
     pub socket: Option<String>,
     pub codec_id: Option<String>,
     pub tags: BTreeMap<String, serde_json::Value>,
+    /// Optional accepted compute submission. Omission preserves the value on a refresh
+    /// with the same registration ID, role and exact process identity.
+    pub compute_continuation: Option<ComputeContinuation>,
+    /// Optional original custody reference. A refresh preserves it under the same rules
+    /// as the continuation. When both are present, their job keys must match.
+    pub caller_exit_custody: Option<CallerExitCustody>,
     /// Optional logical agent identity decoupled from transport/process incarnation.
     pub logical_id: Option<String>,
     /// Optional raw or canonical harness name (normalized and checked against headless policy).
@@ -572,6 +596,8 @@ impl RegisterRequest {
             socket: None,
             codec_id: None,
             tags: BTreeMap::new(),
+            compute_continuation: None,
+            caller_exit_custody: None,
             logical_id: None,
             canonical_harness: None,
             headless_capable: false,

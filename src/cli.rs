@@ -23,8 +23,8 @@ Usage:
   membus-agent-registry --endpoint tcp://HOST:PORT | --pipe PIPE [--namespace NS] <command> ...
 
 Commands:
-  register <id> <pid> [--creation-filetime U64] [--registration-id ID] [--socket S] [--codec-id C] [--tags-json JSON]
-  register-launcher <id> <pid> [--creation-filetime U64] [--registration-id ID] [--socket S] [--codec-id C] [--tags-json JSON]
+  register <id> <pid> [registration options]
+  register-launcher <id> <pid> [registration options]
   unregister <id> <pid> [--creation-filetime U64] [--registration-id ID]
   get <id>
   by-process <pid> [--creation-filetime U64] [--limit N]
@@ -32,6 +32,10 @@ Commands:
   by-tag <key> [--value V] [--limit N]
   counts
   inspect-lease <resource>
+
+Registration options:
+  --creation-filetime U64  --registration-id ID  --socket S  --codec-id C  --tags-json JSON
+  --compute-continuation-json JSON  --caller-exit-custody-json JSON
 ";
 
 #[derive(Debug)]
@@ -148,6 +152,8 @@ async fn register(
     let mut socket = None;
     let mut codec_id = None;
     let mut tags = BTreeMap::new();
+    let mut compute_continuation = None;
+    let mut caller_exit_custody = None;
     let mut i = 2;
     while i < tail.len() {
         let flag = tail[i].as_str();
@@ -163,6 +169,14 @@ async fn register(
             "--socket" => socket = Some(val.clone()),
             "--codec-id" => codec_id = Some(val.clone()),
             "--tags-json" => tags = parse_tags_json(val)?,
+            "--compute-continuation-json" => {
+                compute_continuation =
+                    Some(serde_json::from_str(val).map_err(|e| format!("invalid {flag}: {e}"))?);
+            }
+            "--caller-exit-custody-json" => {
+                caller_exit_custody =
+                    Some(serde_json::from_str(val).map_err(|e| format!("invalid {flag}: {e}"))?);
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -173,6 +187,8 @@ async fn register(
     req.socket = socket;
     req.codec_id = codec_id;
     req.tags = tags;
+    req.compute_continuation = compute_continuation;
+    req.caller_exit_custody = caller_exit_custody;
     let res = if cmd == "register-launcher" {
         reg.register_launcher(req).await
     } else {

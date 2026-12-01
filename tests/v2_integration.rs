@@ -11,8 +11,8 @@ use membus::{
 };
 use membus_agent_registry::{
     current_process_identity, inspect_live_pid, native_handle_count, AgentRegistryV2, AgentState,
-    DownBasis, EventKind, ProcessIdentity, ProcessWatcher, RegisterRequest, RegistryError,
-    UnregisterRequest, WatcherConfig,
+    CallerExitCustody, ComputeContinuation, ComputeTaskRef, DownBasis, EventKind, ProcessIdentity,
+    ProcessWatcher, RegisterRequest, RegistryError, UnregisterRequest, WatcherConfig,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -59,6 +59,10 @@ impl TestEnv {
 
     async fn start_with_auth(auth: Option<AuthConfig>) -> Self {
         let dir = TempDir::new().expect("tempdir");
+        Self::start_in(dir, auth).await
+    }
+
+    async fn start_in(dir: TempDir, auth: Option<AuthConfig>) -> Self {
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
         let storage = Arc::new(
@@ -94,6 +98,331 @@ impl TestEnv {
             _server_handle: server_handle,
             registry,
         }
+    }
+}
+
+fn compute_request(id: &str, process: ProcessIdentity, job: u64) -> RegisterRequest {
+    let job_key = format!("{job:064x}");
+    let mut request = RegisterRequest::new(id, process);
+    request.compute_continuation = Some(ComputeContinuation {
+        job_key: job_key.clone(),
+        request_digest: "a".repeat(64),
+        continuation: ComputeTaskRef {
+            graph_id: "compute-graph".into(),
+            node_id: format!("follow-up-{job}"),
+        },
+    });
+    request.caller_exit_custody = Some(CallerExitCustody {
+        job_key,
+        namespace: "compute-custody".into(),
+        record_id: format!("original-{job}"),
+        generation: job + 1,
+    });
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_register_accepts_compute_references() {
+    let env = TestEnv::start().await;
+    let process = ProcessIdentity::new(42, 100);
+    let req = compute_request("compute-cli", process, 9);
+    let membus::Endpoint::Tcp(addr) = env._server_handle.endpoint() else {
+        panic!("expected TCP fixture");
+    };
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_membus-agent-registry"));
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd.args([
+        "--endpoint",
+        &format!("tcp://{addr}"),
+        "--namespace",
+        env.registry.namespace(),
+        "register-launcher",
+        &req.id,
+        &process.pid.to_string(),
+        "--creation-filetime",
+        &process.creation_filetime.to_string(),
+        "--compute-continuation-json",
+        &serde_json::to_string(req.compute_continuation.as_ref().unwrap()).unwrap(),
+        "--caller-exit-custody-json",
+        &serde_json::to_string(req.caller_exit_custody.as_ref().unwrap()).unwrap(),
+    ]);
+    let output = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: membus_agent_registry::VersionedAgent =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result.record.state, AgentState::Pending);
+    assert_eq!(
+        result.record.registrations[0].compute_continuation,
+        req.compute_continuation
+    );
+    assert_eq!(
+        result.record.registrations[0].caller_exit_custody,
+        req.caller_exit_custody
+    );
+    assert_eq!(env.registry.get(&req.id).await.unwrap(), Some(result));
+}
+
+#[tokio::test]
+async fn compute_references_survive_legacy_refresh_caller_exit_and_resident_reopen() {
+    let env = TestEnv::start().await;
+    let registry = env.registry.clone().with_ack(membus::Ack::Fast);
+    let id = "compute-caller";
+    let caller = ProcessIdentity::new(42, 100);
+    let request = compute_request(id, caller, 1);
+    let initial = registry.register_host(request.clone()).await.unwrap();
+    assert_eq!(
+        registry.register_host(request.clone()).await.unwrap(),
+        initial
+    );
+    assert_eq!(
+        registry
+            .register_host(RegisterRequest::new(id, caller))
+            .await
+            .unwrap(),
+        initial
+    );
+
+    let launcher = ProcessIdentity::new(43, 200);
+    let contribution = registry
+        .register_launcher(compute_request(id, launcher, 2))
+        .await
+        .unwrap();
+    assert_eq!(contribution.record.registrations.len(), 2);
+    let unregistered = registry
+        .unregister(UnregisterRequest::new(id, caller))
+        .await
+        .unwrap();
+    assert_eq!(unregistered.record.state, AgentState::Pending);
+    assert_eq!(unregistered.record.registrations[0].state, AgentState::Down);
+    assert_eq!(
+        unregistered.record.registrations[0].compute_continuation,
+        request.compute_continuation
+    );
+    assert_eq!(
+        unregistered.record.registrations[0].caller_exit_custody,
+        request.caller_exit_custody
+    );
+    assert_eq!(
+        unregistered.record.registrations[1],
+        contribution.record.registrations[1]
+    );
+
+    drop(registry);
+    let TestEnv {
+        _dir: dir,
+        storage,
+        _server_handle: server,
+        registry,
+    } = env;
+    drop(registry);
+    server
+        .shutdown_with_timeout(Duration::from_secs(10))
+        .await
+        .unwrap();
+    drop(storage);
+
+    let reopened = TestEnv::start_in(dir, None).await;
+    assert_eq!(reopened.registry.get(id).await.unwrap(), Some(unregistered));
+    let next_caller = ProcessIdentity::new(caller.pid, 300);
+    let replacement = reopened
+        .registry
+        .register_host(RegisterRequest::new(id, next_caller))
+        .await
+        .unwrap();
+    assert_eq!(replacement.record.generation, 2);
+    assert_eq!(
+        replacement.record.registrations[0],
+        contribution.record.registrations[1]
+    );
+    let entry = &replacement.record.registrations[1];
+    assert_eq!(entry.process, next_caller);
+    assert_eq!(entry.compute_continuation, None);
+    assert_eq!(entry.caller_exit_custody, None);
+    assert!(reopened
+        .registry
+        .publish_kernel_down(id, caller, DownBasis::KernelCreationTimeMismatch)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn invalid_compute_references_never_change_the_registration() {
+    let env = TestEnv::start().await;
+    let id = "compute-invalid";
+    let caller = ProcessIdentity::new(42, 100);
+    let mut invalid = compute_request(id, caller, 3);
+    invalid
+        .compute_continuation
+        .as_mut()
+        .unwrap()
+        .request_digest = "A".repeat(64);
+    assert!(matches!(
+        env.registry.register_host(invalid).await,
+        Err(RegistryError::InvalidArgument(_))
+    ));
+    assert!(env.registry.get(id).await.unwrap().is_none());
+
+    let accepted = compute_request(id, caller, 3);
+    let registered = env.registry.register_host(accepted.clone()).await.unwrap();
+    let mut different_job = compute_request(id, caller, 4);
+    different_job.caller_exit_custody = None;
+    let mut bad_generation = accepted.clone();
+    bad_generation
+        .caller_exit_custody
+        .as_mut()
+        .unwrap()
+        .generation = 0;
+    let mut oversized = accepted.clone();
+    oversized
+        .compute_continuation
+        .as_mut()
+        .unwrap()
+        .continuation
+        .graph_id = "é".repeat(129);
+    let mut control_character = accepted.clone();
+    control_character
+        .caller_exit_custody
+        .as_mut()
+        .unwrap()
+        .record_id = "a\0b".into();
+    for request in [different_job, bad_generation, oversized, control_character] {
+        assert!(matches!(
+            env.registry.register_host(request).await,
+            Err(RegistryError::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(
+        env.registry.get(id).await.unwrap(),
+        Some(registered.clone())
+    );
+
+    let mut corrupt = serde_json::to_value(registered.record).unwrap();
+    let key = membus_agent_registry::agent_key(id).unwrap();
+    let custody = &mut corrupt["registrations"][0]["caller_exit_custody"];
+    custody["generation"] = json!(0);
+    env.registry
+        .client()
+        .put(
+            env.registry.namespace(),
+            &key,
+            &serde_json::to_vec(&corrupt).unwrap(),
+            membus::Ack::Flush,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.registry.get(id).await,
+        Err(RegistryError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn compute_reference_updates_use_registration_compare_and_swap() {
+    let env = TestEnv::start().await;
+    let id = "compute-updated";
+    let process = ProcessIdentity::new(42, 100);
+    let initial = env
+        .registry
+        .register_host(compute_request(id, process, 5))
+        .await
+        .unwrap();
+    let update = |job| {
+        let mut request = compute_request(id, process, job);
+        request.expected_kv_version = Some(initial.kv_version);
+        request
+    };
+    let (first, second) = tokio::join!(
+        env.registry.register_host(update(6)),
+        env.registry.register_host(update(7))
+    );
+    let winner = match (first, second) {
+        (Ok(winner), Err(RegistryError::Conflict(_)))
+        | (Err(RegistryError::Conflict(_)), Ok(winner)) => winner,
+        other => panic!("expected one CAS winner, got {other:?}"),
+    };
+    assert_eq!(winner.record.revision, initial.record.revision + 1);
+    assert_eq!(winner.record.generation, initial.record.generation);
+    let entry = &winner.record.registrations[0];
+    assert_eq!(
+        entry.compute_continuation.as_ref().unwrap().job_key,
+        entry.caller_exit_custody.as_ref().unwrap().job_key
+    );
+    assert_eq!(env.registry.get(id).await.unwrap(), Some(winner));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compute_registrations_scale_to_50_and_120_concurrent_agents() {
+    let env = TestEnv::start().await;
+    for count in [50, 120] {
+        let registry =
+            AgentRegistryV2::new(env.registry.client().clone(), format!("agents-{count}"));
+        let barrier = Arc::new(tokio::sync::Barrier::new(count));
+        let mut workers = tokio::task::JoinSet::new();
+        for index in 0..count {
+            let registry = registry.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.spawn(async move {
+                let id = format!("compute-agent-{index:03}");
+                let process = ProcessIdentity::new(index as u32 + 1, 100);
+                let request = compute_request(&id, process, index as u64);
+                barrier.wait().await;
+                let registered = registry.register_host(request.clone()).await.unwrap();
+                assert_eq!(
+                    registry.register_host(request.clone()).await.unwrap(),
+                    registered
+                );
+                registry
+                    .publish_kernel_down(&id, process, DownBasis::KernelWaitExactIdentity)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (id, request)
+            });
+        }
+        let expected: BTreeMap<_, _> = timeout(Duration::from_secs(45), async {
+            let mut expected = BTreeMap::new();
+            while let Some(result) = workers.join_next().await {
+                let (id, request) = result.unwrap();
+                assert!(expected.insert(id, request).is_none());
+            }
+            expected
+        })
+        .await
+        .unwrap();
+        assert_eq!(expected.len(), count);
+
+        let snapshot = registry.open_snapshot().await.unwrap();
+        assert_eq!(snapshot.counts().await.unwrap().down, count);
+        let mut cursor = None;
+        let mut remaining = expected;
+        loop {
+            let page = snapshot
+                .list_by_state(Some(AgentState::Down), cursor, 31)
+                .await
+                .unwrap();
+            for item in page.items {
+                let req = remaining.remove(&item.record.id).unwrap();
+                let entry = &item.record.registrations[0];
+                assert_eq!(entry.process, req.process);
+                assert_eq!(entry.compute_continuation, req.compute_continuation);
+                assert_eq!(entry.caller_exit_custody, req.caller_exit_custody);
+            }
+            if !page.truncated {
+                break;
+            }
+            cursor = Some(page.next_cursor.expect("truncated page cursor"));
+        }
+        assert!(remaining.is_empty());
+        snapshot.close().await.unwrap();
     }
 }
 
@@ -1038,7 +1367,8 @@ async fn real_child_process_watcher_publishes_kernel_down_with_zero_handle_leak(
     let current_identity = current_process_identity().expect("current process identity");
 
     // Agent 1: host-only on child process.
-    reg.register_host(RegisterRequest::new("child-host-only", child_identity))
+    let compute_caller = compute_request("child-host-only", child_identity, 8);
+    reg.register_host(compute_caller.clone())
         .await
         .expect("register child-host-only");
 
@@ -1094,6 +1424,14 @@ async fn real_child_process_watcher_publishes_kernel_down_with_zero_handle_leak(
     assert_eq!(host_only.state, AgentState::Down);
     assert_eq!(host_only.last_event, EventKind::KernelDown);
     assert_eq!(host_only.down_basis, Some(DownBasis::KernelWaitExactIdentity));
+    assert_eq!(
+        host_only.registrations[0].compute_continuation,
+        compute_caller.compute_continuation
+    );
+    assert_eq!(
+        host_only.registrations[0].caller_exit_custody,
+        compute_caller.caller_exit_custody
+    );
 
     // Agent 2's live launcher survived -> transitions to Pending, NOT Down!
     let with_launcher = kernel_downs

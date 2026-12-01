@@ -83,6 +83,20 @@ async fn multi_machine_node_heartbeat_and_atomic_lease_fencing_work_end_to_end()
         socket: None,
         codec_id: Some("claude-code".to_owned()),
         tags,
+        compute_continuation: Some(membus_agent_registry::ComputeContinuation {
+            job_key: "1".repeat(64),
+            request_digest: "2".repeat(64),
+            continuation: membus_agent_registry::ComputeTaskRef {
+                graph_id: "compute-graph".into(),
+                node_id: "follow-up".into(),
+            },
+        }),
+        caller_exit_custody: Some(membus_agent_registry::CallerExitCustody {
+            job_key: "1".repeat(64),
+            namespace: "compute-custody".into(),
+            record_id: "original-1".into(),
+            generation: 8,
+        }),
         registration_id: Some("node-host".to_owned()),
         expected_kv_version: None,
         expected_revision: None,
@@ -95,6 +109,14 @@ async fn multi_machine_node_heartbeat_and_atomic_lease_fencing_work_end_to_end()
         .await
         .expect("fenced registration succeeds");
     assert_eq!(registered.record.id, "agent-node-1");
+    assert_eq!(
+        registered.record.registrations[0].compute_continuation,
+        req.compute_continuation
+    );
+    assert_eq!(
+        registered.record.registrations[0].caller_exit_custody,
+        req.caller_exit_custody
+    );
 
     // 3. Query agents belonging to `macbook-pro-1` in O(log N) via `list_by_node_id`.
     let page = reg

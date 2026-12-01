@@ -5,10 +5,11 @@ use membus::{ExpectedVersion, LeaseGrant};
 use super::host_supersession::apply_host_supersession;
 use super::node_leases::resolve_register_policy;
 use crate::types::{
-    canonicalize_harness, evaluate_headless_policy, validate_id, validate_identity_policy_fields,
-    validate_optional_fields, validate_registration_id, validate_tags, AgentRecord, AgentState,
-    EventKind, RegisterRequest, RegistrationEntry, RegistrationKind, RegistryError, VersionedAgent,
-    HEADLESS_POLICY_VERSION, MAX_REGISTRATIONS_PER_AGENT, PROTOCOL_VERSION,
+    canonicalize_harness, evaluate_headless_policy, validate_compute_references, validate_id,
+    validate_identity_policy_fields, validate_optional_fields, validate_registration_id,
+    validate_tags, AgentRecord, AgentState, EventKind, RegisterRequest, RegistrationEntry,
+    RegistrationKind, RegistryError, VersionedAgent, HEADLESS_POLICY_VERSION,
+    MAX_REGISTRATIONS_PER_AGENT, PROTOCOL_VERSION,
 };
 
 pub(super) enum RegistrationPlan {
@@ -59,22 +60,13 @@ pub(super) fn plan_registration(
         apply_host_supersession(&mut record, req.process)?;
     }
 
-    let new_entry = RegistrationEntry {
-        registration_id: reg_id.to_owned(),
-        kind,
-        state: AgentState::Up,
-        process: req.process,
-        socket: req.socket.clone(),
-        codec_id: req.codec_id.clone(),
-        tags: req.tags.clone(),
-        down_basis: None,
-    };
-
     // Evaluate policy against the same registration list a write will persist.
     let position = record
         .registrations
         .iter()
         .position(|r| r.registration_id == reg_id);
+    let previous = position.map(|pos| &record.registrations[pos]);
+    let new_entry = plan_entry(&req, kind, reg_id, previous)?;
     let mut registrations = record.registrations.clone();
     match position {
         Some(pos) => registrations[pos] = new_entry,
@@ -149,6 +141,38 @@ pub(super) fn plan_registration(
     Ok(RegistrationPlan::Write {
         expected_version,
         record,
+    })
+}
+
+fn plan_entry(
+    req: &RegisterRequest,
+    kind: RegistrationKind,
+    registration_id: &str,
+    previous: Option<&RegistrationEntry>,
+) -> Result<RegistrationEntry, RegistryError> {
+    let refresh = previous.filter(|entry| entry.kind == kind && entry.process == req.process);
+    let compute_continuation = req
+        .compute_continuation
+        .as_ref()
+        .or_else(|| refresh.and_then(|entry| entry.compute_continuation.as_ref()));
+    let caller_exit_custody = req
+        .caller_exit_custody
+        .as_ref()
+        .or_else(|| refresh.and_then(|entry| entry.caller_exit_custody.as_ref()));
+    validate_compute_references(compute_continuation, caller_exit_custody).map_err(|field| {
+        RegistryError::InvalidArgument(format!("invalid compute reference: {field}"))
+    })?;
+    Ok(RegistrationEntry {
+        registration_id: registration_id.to_owned(),
+        kind,
+        state: AgentState::Up,
+        process: req.process,
+        socket: req.socket.clone(),
+        codec_id: req.codec_id.clone(),
+        tags: req.tags.clone(),
+        down_basis: None,
+        compute_continuation: compute_continuation.cloned(),
+        caller_exit_custody: caller_exit_custody.cloned(),
     })
 }
 

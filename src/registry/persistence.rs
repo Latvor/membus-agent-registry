@@ -1,0 +1,190 @@
+//! Persist agent records and their indexes under Membus version and lease guards.
+
+use membus::{
+    Ack, ExpectedVersion, IndexedMutation, LeaseGrant, LeaseGuard, MutationOp, VersionGuard,
+    WriteMutation,
+};
+
+use super::{decode_stored_agent, AgentRegistryV2};
+use crate::types::{
+    agent_key, build_index_mutations, lease_fence_key, AgentRecord, RegistryError, VersionedAgent,
+};
+
+impl AgentRegistryV2 {
+    /// Point-read the current committed [`VersionedAgent`] for `agent_id`.
+    pub async fn get(&self, agent_id: &str) -> Result<Option<VersionedAgent>, RegistryError> {
+        let key = agent_key(agent_id)?;
+        let Some(stored) = self
+            .client
+            .get(&self.namespace, &key)
+            .await
+            .map_err(RegistryError::from_membus)?
+        else {
+            return Ok(None);
+        };
+        decode_stored_agent(agent_id, stored.meta.version, &stored.value).map(Some)
+    }
+
+    /// Delete an agent record and atomically retract all of its `by_pid`/`by_state`/`by_tag` postings.
+    pub async fn delete_agent(
+        &self,
+        agent_id: &str,
+        expected_kv_version: ExpectedVersion,
+    ) -> Result<(), RegistryError> {
+        let key = agent_key(agent_id)?;
+        self.client
+            .remove_indexed(&self.namespace, &key, self.ack, expected_kv_version, None)
+            .await
+            .map_err(RegistryError::from_membus)?;
+        Ok(())
+    }
+
+    /// Validate whether `grant` still holds an active unexpired lease.
+    pub async fn validate_lease(&self, grant: &LeaseGrant) -> Result<bool, RegistryError> {
+        self.validate_grant_namespace(grant)?;
+        self.client
+            .validate_lease(
+                &self.namespace,
+                &grant.resource,
+                &grant.holder,
+                grant.generation,
+                &grant.token,
+            )
+            .await
+            .map_err(RegistryError::from_membus)
+    }
+
+    pub(super) async fn prepare_lease_fence(
+        &self,
+        grant: &LeaseGrant,
+    ) -> Result<LeaseFenceGuard, RegistryError> {
+        self.validate_grant_namespace(grant)?;
+        let valid = self.validate_lease(grant).await?;
+        if !valid {
+            return Err(RegistryError::Conflict(format!(
+                "lease '{}' generation {} is not active or token mismatch",
+                grant.resource, grant.generation
+            )));
+        }
+
+        let fence_key = lease_fence_key(&grant.resource)?;
+        let existing = self
+            .client
+            .get(&self.namespace, &fence_key)
+            .await
+            .map_err(RegistryError::from_membus)?;
+
+        let expected = match existing {
+            Some(rec) => {
+                if rec.value.len() != 8 {
+                    return Err(RegistryError::Corrupt(
+                        "invalid lease fence encoding".to_owned(),
+                    ));
+                }
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&rec.value);
+                let persisted_gen = u64::from_be_bytes(arr);
+                if grant.generation < persisted_gen {
+                    return Err(RegistryError::Conflict(format!(
+                        "stale lease generation {} < persisted fence {}",
+                        grant.generation, persisted_gen
+                    )));
+                }
+                ExpectedVersion::Version(rec.meta.version)
+            }
+            None => ExpectedVersion::Absent,
+        };
+
+        Ok(LeaseFenceGuard {
+            fence_key,
+            expected,
+            generation: grant.generation,
+            lease_guard: LeaseGuard::from_grant(grant),
+        })
+    }
+
+    pub(super) async fn commit_record(
+        &self,
+        key: &[u8],
+        expected_version: ExpectedVersion,
+        record: AgentRecord,
+        fence: Option<LeaseFenceGuard>,
+    ) -> Result<VersionedAgent, RegistryError> {
+        let ack = if record.registrations.iter().any(|entry| {
+            entry.compute_continuation.is_some() || entry.caller_exit_custody.is_some()
+        }) {
+            Ack::Flush
+        } else {
+            self.ack
+        };
+        let encoded = serde_json::to_vec(&record)
+            .map_err(|e| RegistryError::Corrupt(format!("agent record encode: {e}")))?;
+        let indexes = build_index_mutations(&record)?;
+
+        let mut guards = Vec::with_capacity(2);
+        let mut mutations = Vec::with_capacity(2);
+        let mut lease_guards = Vec::with_capacity(1);
+
+        if let Some(f) = fence {
+            lease_guards.push(f.lease_guard);
+            guards.push(VersionGuard {
+                namespace: self.namespace.clone(),
+                key: f.fence_key.clone(),
+                expected: f.expected,
+            });
+            mutations.push(IndexedMutation {
+                mutation: WriteMutation {
+                    namespace: self.namespace.clone(),
+                    key: f.fence_key,
+                    op: MutationOp::Put {
+                        value: f.generation.to_be_bytes().to_vec(),
+                    },
+                },
+                indexes: None,
+                search_op: None,
+            });
+        }
+
+        guards.push(VersionGuard {
+            namespace: self.namespace.clone(),
+            key: key.to_vec(),
+            expected: expected_version,
+        });
+        let agent_mutation_idx = mutations.len();
+        mutations.push(IndexedMutation {
+            mutation: WriteMutation {
+                namespace: self.namespace.clone(),
+                key: key.to_vec(),
+                op: MutationOp::Put { value: encoded },
+            },
+            indexes: Some(indexes),
+            search_op: None,
+        });
+
+        let commit = if lease_guards.is_empty() {
+            self.client
+                .commit_indexed_tx(guards, mutations, ack)
+                .await
+                .map_err(RegistryError::from_membus)?
+        } else {
+            self.client
+                .commit_indexed_tx_with_leases(guards, lease_guards, mutations, ack)
+                .await
+                .map_err(RegistryError::from_membus)?
+        };
+
+        let kv_version = *commit
+            .versions
+            .get(agent_mutation_idx)
+            .ok_or_else(|| RegistryError::Corrupt("missing committed version".to_owned()))?;
+
+        Ok(VersionedAgent { kv_version, record })
+    }
+}
+
+pub(super) struct LeaseFenceGuard {
+    fence_key: Vec<u8>,
+    expected: ExpectedVersion,
+    generation: u64,
+    lease_guard: LeaseGuard,
+}
