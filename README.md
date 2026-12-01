@@ -63,10 +63,21 @@ cargo test --locked --no-fail-fast
 
 This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/nestharus/semantic-profiler) via `semantic-profile.json` and `semantic-baseline.json`.
 
-To verify all declared architectural budgets and compare against the committed baseline:
+CI runs the pinned profiler against the current checkout and uses
+`semantic-baseline.json` for comparison. It fetches full Git history so the check
+can use up to 100 commits reachable from the checked-out `HEAD`. To reproduce it
+in PowerShell, use the same commit and a non-shallow clone at the revision under
+test.
 
-```sh
-semantic-profiler check . --require-profile --base semantic-baseline.json
+```powershell
+$profilerRoot = Join-Path $env:TEMP semantic-profiler
+cargo install --git https://github.com/nestharus/semantic-profiler.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root $profilerRoot
+& "$profilerRoot/bin/semantic-profiler.exe" check . --require-profile --base semantic-baseline.json --window 100
 ```
 
-CI (`.github/workflows/ci.yml`) enforces `[lints]` via `cargo clippy --locked --all-targets -- -D warnings`, runs `cargo test --locked`, enforces the zero-SQLite dependency policy, and validates `semantic-profile.json` and `semantic-baseline.json` invariants on every push and pull request.
+The check exits 2 when the current checkout exceeds a declared budget, including
+a hotspot score above 180 or more than one phantom coupling. Retain the
+committed baseline for comparison until a clean measurement is available.
+
+CI also runs Clippy and the test suite, enforces the zero-SQLite dependency policy,
+and validates the profile and baseline files on every push and pull request.

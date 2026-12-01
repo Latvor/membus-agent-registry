@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -325,3 +327,13 @@ jobs:
 
       - name: Test suite
         run: cargo test --locked
+
+      - name: Install pinned semantic-profiler
+        shell: pwsh
+        run: cargo install --git https://github.com/nestharus/semantic-profiler.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root "$env:RUNNER_TEMP/semantic-profiler"
+
+      - name: Check live semantic budgets
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP/semantic-profiler/bin/semantic-profiler.exe" check . --require-profile --base semantic-baseline.json --window 100
+          exit $LASTEXITCODE
