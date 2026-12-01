@@ -19,7 +19,7 @@
   "layers": [
     {
       "name": "cli",
-      "globs": ["src/main.rs"]
+      "globs": ["src/cli.rs", "src/bin/**"]
     },
     {
       "name": "facade",

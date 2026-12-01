@@ -1,11 +1,19 @@
 //! Thin CLI client talking directly to a `membus` v2 endpoint via [`AgentRegistryV2`].
+//!
+//! The `membus-agent-registry` binary is only an entry point that calls [`main`]. Keeping the
+//! command parsing and dispatch in this library module gives the CLI explicit, crate-qualified
+//! dependencies on the registry, platform and types modules it drives.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use membus_agent_registry::{
-    inspect_live_pid, AgentRegistryV2, AgentState, Client, Endpoint, ProcessIdentity,
-    RegisterRequest, UnregisterRequest, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
+use membus::{Client, Endpoint};
+
+use crate::platform::inspect_live_pid;
+use crate::registry::AgentRegistryV2;
+use crate::types::{
+    AgentState, ProcessIdentity, RegisterRequest, UnregisterRequest, DEFAULT_NAMESPACE,
+    DEFAULT_PAGE_LIMIT,
 };
 
 const USAGE: &str = "\
@@ -322,7 +330,8 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     }
 }
 
-fn main() {
+/// Run the CLI with the process arguments, print the JSON result and exit non-zero on failure.
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = match parse_global(&args) {
         Ok(c) => c,

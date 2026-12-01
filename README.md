@@ -48,7 +48,9 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - `src/platform.rs` — slim Win32 kernel process handle, `GetProcessTimes`, and
   blocking `WaitForMultipleObjects` primitives (with safe non-Windows fallback).
 - `src/watcher.rs` — bounded sharded `ProcessWatcher` publishing `kernel-down`.
-- `src/main.rs` — thin CLI client connecting directly to a `membus` v2 endpoint.
+- `src/cli.rs` — CLI client connecting directly to a `membus` v2 endpoint; it
+  imports the registry, platform and types modules by crate path.
+- `src/bin/membus-agent-registry.rs` — thin binary entry point calling `cli::main`.
 - `tests/v2_integration.rs` — self-contained integration suite against an
   ephemeral in-process `membus` v2 server.
 

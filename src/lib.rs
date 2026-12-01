@@ -14,7 +14,9 @@
 //! - [`ProcessWatcher`]: Event-driven Win32 kernel process watcher (`OpenProcess` +
 //!   `GetProcessTimes` anti-PID-reuse + blocking `WaitForMultipleObjects` — zero polling,
 //!   zero leaked handles) publishing `kernel-down` via `commit_indexed_tx`.
+//! - [`cli`]: Command-line client behind the thin `membus-agent-registry` binary entry point.
 
+pub mod cli;
 pub mod platform;
 pub mod registry;
 pub mod types;
