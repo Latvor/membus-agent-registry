@@ -19,6 +19,15 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - **Consistent Paginated Reads (`open_snapshot`):** Multi-page queries and counts
   execute against a server-pinned RocksDB MVCC snapshot (`AgentSnapshot`),
   requiring zero client-side RAM cache.
+- **Scoped Coverage on Every Page (`page`, `collect`):** A bounded page is never
+  presented as complete coverage. Each `AgentPage` carries its `scope` (for
+  example `by_tag:node_id`), `covered_count` (rows delivered by this and earlier
+  pages), `total_or_more` (exact when complete, otherwise `covered_count + 1`),
+  `truncated`, and an opaque, scope-bound `next_cursor` (`PageCursor`) that resumes
+  at the next authorized page. `AgentScope::all_nodes()` / `AgentScope::node(id)`
+  page machines; `collect` traverses every page at one pinned snapshot and errors
+  rather than stopping early. A cursor replayed against another scope or namespace
+  is refused.
 - **Live Push Updates (`SignalBroker`):** `AgentRegistryV2::subscribe` wraps
   `subscribe_each_change` on the `agent/` prefix. When a subscriber falls behind
   a trimmed log horizon or across a server restart, `AgentSubscription::next_event`
@@ -49,6 +58,18 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
   never revives, so a record that re-registered after the snapshot is skipped. The
   CLI exposes both as `roster-health` and `evict-stale`.
 
+## CLI paging
+
+```sh
+membus-agent-registry --endpoint tcp://HOST:PORT by-node --limit 50          # first 50 machines
+membus-agent-registry --endpoint tcp://HOST:PORT by-node --limit 50 --cursor <next_cursor>
+membus-agent-registry --endpoint tcp://HOST:PORT by-node --all               # every machine
+```
+
+`list`, `by-tag`, `by-process` and `by-node` accept `--limit`, `--cursor` and
+`--all`. When `truncated` is `true`, follow `next_cursor` before treating the
+result as complete.
+
 ## Layout
 
 - `src/lib.rs` — public facade re-exporting `AgentRegistryV2`, `AgentSnapshot`,
@@ -69,6 +90,9 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - `src/bin/membus-agent-registry.rs` — thin binary entry point calling `cli::main`.
 - `tests/v2_integration.rs` — self-contained integration suite against an
   ephemeral in-process `membus` v2 server.
+- `src/types/paging.rs` — `AgentScope`, `PageCursor`, `PageCoverage` and `AgentPage`.
+- `tests/machine_pages.rs` — machines #50, #51 and #150 across 50-row pages,
+  off-page revision discovery, scoped cursors and CLI paging.
 - `tests/roster_burst.rs` — 50, 80 and 120 agent burst of fenced registration,
   heartbeats, role claims, exits, health projection and eviction with zero conflicts.
 

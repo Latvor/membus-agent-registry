@@ -24,12 +24,12 @@ use self::registration::{
 };
 
 use crate::types::{
-    agent_key, decode_agent_id, encode_pid_prefix, encode_state_prefix, encode_tag_prefix,
-    lease_fence_key, node_lease_resource, validate_id, validate_node_id,
-    validate_registration_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
-    DownBasis, EventKind, ProcessIdentity, RegisterRequest, RegistrationKind, RegistryError,
-    ResyncSnapshot, UnregisterRequest, VersionedAgent, AGENT_KEY_PREFIX, DEFAULT_NAMESPACE,
-    DEFAULT_PAGE_LIMIT, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG, MAX_PAGE_LIMIT, NODE_ID_TAG_KEY,
+    agent_key, decode_agent_id, encode_state_prefix,
+    lease_fence_key, node_lease_resource, validate_id,
+    validate_registration_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentScope,
+    AgentState, DownBasis, EventKind, PageCoverage, PageCursor, ProcessIdentity, RegisterRequest,
+    RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
+    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_STATE, MAX_PAGE_LIMIT,
 };
 
 const MAX_KERNEL_DOWN_RETRIES: usize = 8;
@@ -301,33 +301,59 @@ impl AgentRegistryV2 {
         })
     }
 
+    /// One bounded page of `scope`, resuming after `cursor` (a previous page's `next_cursor`).
+    ///
+    /// Each call reads its own MVCC snapshot. Every page reports explicit coverage:
+    /// `truncated` / `next_cursor` say rows remain, `covered_count` / `total_or_more` say how
+    /// much of the scope the traversal has delivered. Use [`Self::collect`] (or
+    /// [`AgentSnapshot::collect`]) for complete coverage at one snapshot.
+    pub async fn page(
+        &self,
+        scope: &AgentScope,
+        cursor: Option<&PageCursor>,
+        limit: usize,
+    ) -> Result<AgentPage, RegistryError> {
+        let snap = self.open_snapshot().await?;
+        let page = snap.page(scope, cursor, limit).await;
+        let _ = snap.close().await;
+        page
+    }
+
+    /// Traverse every authorized page of `scope` at one pinned snapshot.
+    ///
+    /// Returns a complete page (`truncated == false`, `covered_count == total_or_more`) or an
+    /// error; it never silently stops at a page boundary.
+    pub async fn collect(&self, scope: &AgentScope) -> Result<AgentPage, RegistryError> {
+        let snap = self.open_snapshot().await?;
+        let page = snap.collect(scope).await;
+        let _ = snap.close().await;
+        page
+    }
+
     /// O(log N) lookup by OS process identity (`pid`, optional `creation_filetime`) via `idx_ord("by_pid")`.
     pub async fn by_process(
         &self,
         pid: u32,
         creation_filetime: Option<u64>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        let snap = self.open_snapshot().await?;
-        let page = snap
-            .by_process(pid, creation_filetime, after_cursor, limit)
-            .await?;
-        let _ = snap.close().await;
-        Ok(page)
+        let scope = AgentScope::Process {
+            pid,
+            creation_filetime,
+        };
+        self.page(&scope, after_cursor.as_ref(), limit).await
     }
 
     /// O(log N) paginated list across all agents or one [`AgentState`] via `idx_ord("by_state")`.
     pub async fn list_by_state(
         &self,
         state: Option<AgentState>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        let snap = self.open_snapshot().await?;
-        let page = snap.list_by_state(state, after_cursor, limit).await?;
-        let _ = snap.close().await;
-        Ok(page)
+        self.page(&AgentScope::State(state), after_cursor.as_ref(), limit)
+            .await
     }
 
     /// O(log N) paginated query by tag key (and optional exact canonical tag value) via `idx_ord("by_tag")`.
@@ -335,26 +361,25 @@ impl AgentRegistryV2 {
         &self,
         tag_key: &str,
         tag_value: Option<&str>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        let snap = self.open_snapshot().await?;
-        let page = snap
-            .by_tag(tag_key, tag_value, after_cursor, limit)
-            .await?;
-        let _ = snap.close().await;
-        Ok(page)
+        let scope = AgentScope::Tag {
+            key: tag_key.to_owned(),
+            value: tag_value.map(str::to_owned),
+        };
+        self.page(&scope, after_cursor.as_ref(), limit).await
     }
 
     /// O(log N) paginated query for agents belonging to multi-machine `node_id`.
     pub async fn list_by_node_id(
         &self,
         node_id: &str,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        validate_node_id(node_id)?;
-        self.by_tag(NODE_ID_TAG_KEY, Some(node_id), after_cursor, limit).await
+        self.page(&AgentScope::node(node_id)?, after_cursor.as_ref(), limit)
+            .await
     }
 
     /// Acquire a fenced liveness heartbeat lease for multi-machine `node_id` (`node/<node_id>`).
@@ -433,20 +458,9 @@ impl AgentRegistryV2 {
         let snap = self.open_snapshot().await?;
         let snapshot_seq = snap.snapshot_seq();
 
-        let mut agents = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = snap.list_by_state(None, cursor, MAX_PAGE_LIMIT).await?;
-            agents.extend(page.items);
-            if !page.truncated {
-                break;
-            }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let agents = snap.collect(&AgentScope::State(None)).await;
         let _ = snap.close().await;
+        let agents = agents?.items;
 
         let sub = self.subscribe(health.epoch, snapshot_seq).await?;
         let epoch = sub.epoch();
@@ -625,36 +639,67 @@ impl AgentSnapshot {
         decode_stored_agent(agent_id, stored.meta.version, &stored.value).map(Some)
     }
 
+    /// One bounded page of `scope` at this pinned snapshot, resuming after `cursor`.
+    pub async fn page(
+        &self,
+        scope: &AgentScope,
+        cursor: Option<&PageCursor>,
+        limit: usize,
+    ) -> Result<AgentPage, RegistryError> {
+        scope.validate()?;
+        let (prior, after) = match cursor {
+            Some(cursor) => (
+                cursor.covered_count(),
+                Some(cursor.resume(&self.namespace, scope)?),
+            ),
+            None => (0, None),
+        };
+        self.query_and_hydrate(scope, prior, after, limit).await
+    }
+
+    /// Every authorized page of `scope` at this pinned snapshot, merged into one complete page.
+    pub async fn collect(&self, scope: &AgentScope) -> Result<AgentPage, RegistryError> {
+        let mut page = self.page(scope, None, MAX_PAGE_LIMIT).await?;
+        while let Some(cursor) = page.next_cursor.take() {
+            let next = self.page(scope, Some(&cursor), MAX_PAGE_LIMIT).await?;
+            if next.items.is_empty() {
+                return Err(RegistryError::Corrupt(format!(
+                    "scope '{}' page after {} rows made no progress",
+                    page.scope, page.covered_count
+                )));
+            }
+            page.items.extend(next.items);
+            page.next_cursor = next.next_cursor;
+            page.truncated = next.truncated;
+            page.covered_count = next.covered_count;
+            page.total_or_more = next.total_or_more;
+        }
+        Ok(page)
+    }
+
     /// O(log N) lookup by OS process identity pinned to this MVCC snapshot.
     pub async fn by_process(
         &self,
         pid: u32,
         creation_filetime: Option<u64>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        if pid == 0 {
-            return Err(RegistryError::ProcessUnknown(
-                "pid must be non-zero".to_owned(),
-            ));
-        }
-        let filter = OrderedKeyFilter::Prefix(encode_pid_prefix(pid, creation_filetime));
-        self.query_and_hydrate(IDX_BY_PID, filter, after_cursor, limit)
-            .await
+        let scope = AgentScope::Process {
+            pid,
+            creation_filetime,
+        };
+        self.page(&scope, after_cursor.as_ref(), limit).await
     }
 
     /// O(log N) paginated list across all states or one [`AgentState`] pinned to this snapshot.
     pub async fn list_by_state(
         &self,
         state: Option<AgentState>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        let filter = match state {
-            Some(s) => OrderedKeyFilter::Prefix(encode_state_prefix(s)),
-            None => OrderedKeyFilter::All,
-        };
-        self.query_and_hydrate(IDX_BY_STATE, filter, after_cursor, limit)
+        self.page(&AgentScope::State(state), after_cursor.as_ref(), limit)
             .await
     }
 
@@ -663,17 +708,14 @@ impl AgentSnapshot {
         &self,
         tag_key: &str,
         tag_value: Option<&str>,
-        after_cursor: Option<Vec<u8>>,
+        after_cursor: Option<PageCursor>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
-        if tag_key.is_empty() || tag_key.as_bytes().contains(&0) {
-            return Err(RegistryError::InvalidArgument(
-                "tag_key must be non-empty without NUL".to_owned(),
-            ));
-        }
-        let filter = OrderedKeyFilter::Prefix(encode_tag_prefix(tag_key, tag_value));
-        self.query_and_hydrate(IDX_BY_TAG, filter, after_cursor, limit)
-            .await
+        let scope = AgentScope::Tag {
+            key: tag_key.to_owned(),
+            value: tag_value.map(str::to_owned),
+        };
+        self.page(&scope, after_cursor.as_ref(), limit).await
     }
 
     /// Consistent counts per [`AgentState`] across `idx_ord("by_state")` with zero record body hydration.
@@ -728,8 +770,8 @@ impl AgentSnapshot {
 
     async fn query_and_hydrate(
         &self,
-        index_id: &str,
-        filter: OrderedKeyFilter,
+        scope: &AgentScope,
+        prior: usize,
         after_cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<AgentPage, RegistryError> {
@@ -743,9 +785,11 @@ impl AgentSnapshot {
             .snap
             .query_ordered_index(
                 &self.namespace,
-                index_id,
+                scope.index_id(),
                 OrderedQueryOptions {
-                    filter,
+                    filter: scope
+                        .index_prefix()
+                        .map_or(OrderedKeyFilter::All, OrderedKeyFilter::Prefix),
                     after_cursor,
                     limit: clamped_limit,
                     max_bytes: 1024 * 1024,
@@ -754,41 +798,58 @@ impl AgentSnapshot {
             .await
             .map_err(RegistryError::from_membus)?;
 
-        if idx_page.entries.is_empty() {
-            return Ok(AgentPage {
-                items: Vec::new(),
-                next_cursor: idx_page.next_cursor,
-                truncated: idx_page.truncated,
-                snapshot_seq: idx_page.snapshot_seq,
-            });
+        let mut items = Vec::with_capacity(idx_page.entries.len());
+        if !idx_page.entries.is_empty() {
+            let keys: Vec<Vec<u8>> = idx_page
+                .entries
+                .iter()
+                .map(|h| h.primary_key.clone())
+                .collect();
+            let records = self
+                .snap
+                .get_many(&self.namespace, keys)
+                .await
+                .map_err(RegistryError::from_membus)?;
+            for (hit, maybe_rec) in idx_page.entries.iter().zip(records) {
+                let id = decode_agent_id(&hit.primary_key)?;
+                let Some(stored) = maybe_rec else {
+                    return Err(RegistryError::Corrupt(format!(
+                        "dangling index posting for agent '{id}'"
+                    )));
+                };
+                items.push(decode_stored_agent(&id, stored.meta.version, &stored.value)?);
+            }
         }
 
-        let keys: Vec<Vec<u8>> = idx_page
-            .entries
-            .iter()
-            .map(|h| h.primary_key.clone())
-            .collect();
-        let records = self
-            .snap
-            .get_many(&self.namespace, keys)
-            .await
-            .map_err(RegistryError::from_membus)?;
-
-        let mut items = Vec::with_capacity(records.len());
-        for (hit, maybe_rec) in idx_page.entries.iter().zip(records) {
-            let id = decode_agent_id(&hit.primary_key)?;
-            let Some(stored) = maybe_rec else {
-                return Err(RegistryError::Corrupt(format!(
-                    "dangling index posting for agent '{id}'"
-                )));
-            };
-            items.push(decode_stored_agent(&id, stored.meta.version, &stored.value)?);
-        }
+        let coverage = PageCoverage::after_page(prior, items.len(), idx_page.truncated);
+        let next_cursor = if coverage.truncated {
+            // A truncated page must hand back a resumable position, or callers would
+            // mistake it for complete coverage.
+            let after = idx_page
+                .next_cursor
+                .filter(|_| !items.is_empty())
+                .ok_or_else(|| {
+                    RegistryError::Corrupt(format!(
+                        "scope '{}' reported more rows without a resumable cursor",
+                        scope.label()
+                    ))
+                })?;
+            Some(PageCursor::new(
+                scope.digest(&self.namespace),
+                coverage.covered_count,
+                after,
+            ))
+        } else {
+            None
+        };
 
         Ok(AgentPage {
+            scope: scope.label(),
             items,
-            next_cursor: idx_page.next_cursor,
-            truncated: idx_page.truncated,
+            next_cursor,
+            truncated: coverage.truncated,
+            covered_count: coverage.covered_count,
+            total_or_more: coverage.total_or_more,
             snapshot_seq: idx_page.snapshot_seq,
         })
     }

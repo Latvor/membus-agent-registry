@@ -13,8 +13,8 @@ use crate::platform::inspect_live_pid;
 use crate::registry::AgentRegistryV2;
 use crate::roster::RosterPolicy;
 use crate::types::{
-    AgentState, ProcessIdentity, RegisterRequest, UnregisterRequest, DEFAULT_NAMESPACE,
-    DEFAULT_PAGE_LIMIT,
+    AgentScope, AgentState, PageCursor, ProcessIdentity, RegisterRequest, RegistryError,
+    UnregisterRequest, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
 };
 
 const USAGE: &str = "\
@@ -28,13 +28,21 @@ Commands:
   register-launcher <id> <pid> [registration options]
   unregister <id> <pid> [--creation-filetime U64] [--registration-id ID]
   get <id>
-  by-process <pid> [--creation-filetime U64] [--limit N]
-  list [--state up|pending|down] [--limit N]
-  by-tag <key> [--value V] [--limit N]
+  by-process <pid> [--creation-filetime U64] [paging]
+  list [--state up|pending|down] [paging]
+  by-tag <key> [--value V] [paging]
+  by-node [<node_id>] [paging]          (no node_id: every machine, ordered by node_id)
   counts
   inspect-lease <resource>
   roster-health --heartbeat-ttl-ms MS [--idle-after-ms MS]
   evict-stale --heartbeat-ttl-ms MS [--idle-after-ms MS]
+
+Paging (listing commands):
+  --limit N        page size (default 64, max 256)
+  --cursor TOKEN   resume at the page after a previous result's next_cursor
+  --all            traverse every page at one snapshot (complete coverage)
+  Every result reports scope, covered_count, total_or_more, truncated and next_cursor.
+  truncated=true means more rows exist: the page is NOT complete coverage.
 
 Registration options:
   --creation-filetime U64  --registration-id ID  --socket S  --codec-id C  --tags-json JSON
@@ -243,6 +251,68 @@ async fn roster(
     }
 }
 
+/// Paging flags shared by every listing command plus command-specific value flags.
+#[derive(Debug, Default)]
+struct ListFlags {
+    values: BTreeMap<String, String>,
+    cursor: Option<PageCursor>,
+    limit: usize,
+    all: bool,
+}
+
+impl ListFlags {
+    fn value(&self, flag: &str) -> Option<&str> {
+        self.values.get(flag).map(String::as_str)
+    }
+}
+
+fn parse_flags(tail: &[String], value_flags: &[&str]) -> Result<ListFlags, String> {
+    let mut flags = ListFlags {
+        limit: DEFAULT_PAGE_LIMIT,
+        ..ListFlags::default()
+    };
+    let mut i = 0;
+    while i < tail.len() {
+        let flag = tail[i].as_str();
+        i += 1;
+        if flag == "--all" {
+            flags.all = true;
+            continue;
+        }
+        let val = tail
+            .get(i)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        i += 1;
+        match flag {
+            "--limit" => flags.limit = val.parse().map_err(|_| "invalid limit")?,
+            "--cursor" => flags.cursor = Some(val.parse().map_err(|e: RegistryError| e.to_string())?),
+            known if value_flags.contains(&known) => {
+                flags.values.insert(known.to_owned(), val.clone());
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    if flags.all && flags.cursor.is_some() {
+        return Err("--all traverses every page; it cannot resume from --cursor".to_owned());
+    }
+    Ok(flags)
+}
+
+/// Read one resumable page (or, with `--all`, every page) of `scope` with explicit coverage.
+async fn read_scope(
+    reg: &AgentRegistryV2,
+    scope: &AgentScope,
+    flags: &ListFlags,
+) -> Result<serde_json::Value, String> {
+    let page = if flags.all {
+        reg.collect(scope).await
+    } else {
+        reg.page(scope, flags.cursor.as_ref(), flags.limit).await
+    }
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(page).map_err(|e| e.to_string())
+}
+
 async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     let client = Client::connect(&cli.endpoint)
         .await
@@ -298,83 +368,49 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
                 .ok_or("by-process requires <pid>")?
                 .parse()
                 .map_err(|_| "pid must be an unsigned 32-bit integer")?;
-            let mut creation = None;
-            let mut limit = DEFAULT_PAGE_LIMIT;
-            let mut i = 1;
-            while i < tail.len() {
-                let flag = tail[i].as_str();
-                i += 1;
-                let val = tail
-                    .get(i)
-                    .ok_or_else(|| format!("{flag} requires a value"))?;
-                match flag {
-                    "--creation-filetime" => {
-                        creation = Some(val.parse::<u64>().map_err(|_| "invalid creation-filetime")?);
-                    }
-                    "--limit" => limit = val.parse().map_err(|_| "invalid limit")?,
-                    other => return Err(format!("unknown option '{other}'")),
-                }
-                i += 1;
-            }
-            let page = reg
-                .by_process(pid, creation, None, limit)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
+            let flags = parse_flags(&tail[1..], &["--creation-filetime"])?;
+            let creation_filetime = flags
+                .value("--creation-filetime")
+                .map(|v| v.parse::<u64>().map_err(|_| "invalid creation-filetime"))
+                .transpose()?;
+            let scope = AgentScope::Process {
+                pid,
+                creation_filetime,
+            };
+            read_scope(&reg, &scope, &flags).await
         }
         "list" => {
-            let mut state = None;
-            let mut limit = DEFAULT_PAGE_LIMIT;
-            let mut i = 0;
-            while i < tail.len() {
-                let flag = tail[i].as_str();
-                i += 1;
-                let val = tail
-                    .get(i)
-                    .ok_or_else(|| format!("{flag} requires a value"))?;
-                match flag {
-                    "--state" => {
-                        state = Some(match val.as_str() {
-                            "up" => AgentState::Up,
-                            "pending" => AgentState::Pending,
-                            "down" => AgentState::Down,
-                            other => return Err(format!("invalid state '{other}'")),
-                        });
-                    }
-                    "--limit" => limit = val.parse().map_err(|_| "invalid limit")?,
-                    other => return Err(format!("unknown option '{other}'")),
-                }
-                i += 1;
-            }
-            let page = reg
-                .list_by_state(state, None, limit)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
+            let flags = parse_flags(tail, &["--state"])?;
+            let state = flags
+                .value("--state")
+                .map(|v| match v {
+                    "up" => Ok(AgentState::Up),
+                    "pending" => Ok(AgentState::Pending),
+                    "down" => Ok(AgentState::Down),
+                    other => Err(format!("invalid state '{other}'")),
+                })
+                .transpose()?;
+            read_scope(&reg, &AgentScope::State(state), &flags).await
         }
         "by-tag" => {
             let key = tail.first().ok_or("by-tag requires <key>")?;
-            let mut value = None;
-            let mut limit = DEFAULT_PAGE_LIMIT;
-            let mut i = 1;
-            while i < tail.len() {
-                let flag = tail[i].as_str();
-                i += 1;
-                let val = tail
-                    .get(i)
-                    .ok_or_else(|| format!("{flag} requires a value"))?;
-                match flag {
-                    "--value" => value = Some(val.as_str()),
-                    "--limit" => limit = val.parse().map_err(|_| "invalid limit")?,
-                    other => return Err(format!("unknown option '{other}'")),
-                }
-                i += 1;
-            }
-            let page = reg
-                .by_tag(key, value, None, limit)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
+            let flags = parse_flags(&tail[1..], &["--value"])?;
+            let scope = AgentScope::Tag {
+                key: key.clone(),
+                value: flags.value("--value").map(str::to_owned),
+            };
+            read_scope(&reg, &scope, &flags).await
+        }
+        "by-node" => {
+            let (scope, rest) = match tail.first() {
+                Some(node) if !node.starts_with("--") => (
+                    AgentScope::node(node).map_err(|e| e.to_string())?,
+                    &tail[1..],
+                ),
+                _ => (AgentScope::all_nodes(), tail),
+            };
+            let flags = parse_flags(rest, &[])?;
+            read_scope(&reg, &scope, &flags).await
         }
         "counts" => {
             let counts = reg.counts().await.map_err(|e| e.to_string())?;
@@ -446,6 +482,37 @@ mod cli_tests {
         assert!(parse(&["--heartbeat-ttl-ms", "10", "--idle-after-ms", "11"]).is_err());
         assert!(parse(&["--heartbeat-ttl-ms"]).is_err());
         assert!(parse(&["--bogus", "1"]).is_err());
+    }
+
+    #[test]
+    fn listing_flags_parse_cursor_all_and_command_values() {
+        let flags = parse_flags(&s(&["--state", "up", "--limit", "50"]), &["--state"]).unwrap();
+        assert_eq!(flags.value("--state"), Some("up"));
+        assert_eq!(flags.limit, 50);
+        assert!(!flags.all && flags.cursor.is_none());
+
+        let defaults = parse_flags(&[], &[]).unwrap();
+        assert_eq!(defaults.limit, DEFAULT_PAGE_LIMIT);
+
+        let cursor = "pc1-0123456789abcdef-50-1f00";
+        let flags = parse_flags(&s(&["--cursor", cursor, "--limit", "50"]), &[]).unwrap();
+        let parsed = flags.cursor.expect("cursor");
+        assert_eq!(parsed.covered_count(), 50);
+        assert_eq!(parsed.to_string(), cursor);
+
+        let flags = parse_flags(&s(&["--all", "--value", "m"]), &["--value"]).unwrap();
+        assert!(flags.all);
+        assert_eq!(flags.value("--value"), Some("m"));
+    }
+
+    #[test]
+    fn listing_flags_reject_conflicts_and_garbage() {
+        let parse = |items: &[&str]| parse_flags(&s(items), &["--state"]);
+        assert!(parse(&["--all", "--cursor", "pc1-0123456789abcdef-50-1f00"]).is_err());
+        assert!(parse(&["--cursor", "not-a-cursor"]).is_err());
+        assert!(parse(&["--cursor"]).is_err());
+        assert!(parse(&["--limit", "x"]).is_err());
+        assert!(parse(&["--value", "v"]).is_err());
     }
 
     #[test]

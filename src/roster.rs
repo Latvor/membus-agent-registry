@@ -28,7 +28,8 @@ pub use projection::{
 
 use crate::registry::{AgentRegistryV2, AgentSnapshot};
 use crate::types::{
-    agent_key, build_index_mutations, lease_fence_resource, AgentRecord, AgentState, DownBasis,
+    agent_key, build_index_mutations, lease_fence_resource, AgentRecord, AgentScope, AgentState,
+    DownBasis,
     EventKind, RegistryError, VersionedAgent, LEASE_FENCE_KEY_PREFIX, MAX_PAGE_LIMIT,
 };
 
@@ -192,16 +193,7 @@ async fn read_roster(
     registry: &AgentRegistryV2,
     snap: &AgentSnapshot,
 ) -> Result<(Vec<VersionedAgent>, Vec<String>), RegistryError> {
-    let mut agents = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = snap.list_by_state(None, cursor, MAX_PAGE_LIMIT).await?;
-        agents.extend(page.items);
-        cursor = page.next_cursor.filter(|_| page.truncated);
-        if cursor.is_none() {
-            break;
-        }
-    }
+    let agents = snap.collect(&AgentScope::State(None)).await?.items;
 
     let mut fenced = Vec::new();
     let mut after_key = None;

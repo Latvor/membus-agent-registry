@@ -9,6 +9,7 @@ mod compute;
 mod error;
 mod headless_eligibility;
 mod keys;
+mod paging;
 
 pub(crate) use compute::validate_compute_references;
 pub use compute::{CallerExitCustody, ComputeContinuation, ComputeTaskRef};
@@ -18,6 +19,8 @@ pub use headless_eligibility::{
 };
 
 pub use error::RegistryError;
+
+pub use paging::{AgentPage, AgentScope, PageCoverage, PageCursor};
 
 pub use keys::{
     agent_key, build_index_mutations, canonical_tag_value, decode_agent_id, encode_pid_prefix,
@@ -465,15 +468,6 @@ pub struct AgentSummary {
 pub struct VersionedAgent {
     pub kv_version: u64,
     pub record: AgentRecord,
-}
-
-/// Paginated agent query result pinned to a consistent MVCC snapshot sequence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentPage {
-    pub items: Vec<VersionedAgent>,
-    pub next_cursor: Option<Vec<u8>>,
-    pub truncated: bool,
-    pub snapshot_seq: u64,
 }
 
 /// Aggregate counts per [`AgentState`] computed over `idx_ord("by_state")` in a single MVCC snapshot.
