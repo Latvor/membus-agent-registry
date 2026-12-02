@@ -9,6 +9,8 @@ use std::net::SocketAddr;
 
 use membus::{Client, Endpoint};
 
+mod locality;
+
 use crate::platform::inspect_live_pid;
 use crate::registry::AgentRegistryV2;
 use crate::roster::RosterPolicy;
@@ -86,7 +88,7 @@ fn parse_endpoint(raw: &str) -> Result<Endpoint, String> {
 
 fn parse_global(args: &[String]) -> Result<CliArgs, String> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.to_owned());
+        return Err(format!("{USAGE}\n{}", locality::LOCALITY_USAGE));
     }
     let mut endpoint: Option<Endpoint> = None;
     let mut namespace = DEFAULT_NAMESPACE.to_owned();
@@ -322,6 +324,9 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     let cmd = cli.command[0].as_str();
     let tail = &cli.command[1..];
 
+    if locality::handles(cmd) {
+        return locality::run(&reg, cmd, tail).await;
+    }
     match cmd {
         "register" | "register-launcher" => register(&reg, cmd, tail).await,
         "roster-health" | "evict-stale" => roster(&reg, cmd, tail).await,
@@ -424,7 +429,10 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(info).map_err(|e| e.to_string())
         }
-        other => Err(format!("unknown command '{other}'\n{USAGE}")),
+        other => Err(format!(
+            "unknown command '{other}'\n{USAGE}\n{}",
+            locality::LOCALITY_USAGE
+        )),
     }
 }
 

@@ -104,18 +104,39 @@ impl AgentScope {
 
     /// Stable digest binding a cursor to `(namespace, index, prefix)`.
     pub fn digest(&self, namespace: &str) -> u64 {
-        let mut hash = Fnv64::new();
-        hash.field(namespace.as_bytes());
-        hash.field(self.index_id().as_bytes());
-        match self.index_prefix() {
-            Some(prefix) => {
-                hash.field(b"prefix");
-                hash.field(&prefix);
-            }
-            None => hash.field(b"all"),
-        }
-        hash.finish()
+        scope_digest(
+            namespace,
+            self.index_id(),
+            self.index_prefix().as_deref(),
+            &[],
+        )
     }
+}
+
+/// Stable digest binding a cursor to `(namespace, index, prefix, qualifiers...)`.
+///
+/// Qualifiers bind query parameters that change which rows a page reports (for example an
+/// overlap threshold); with no qualifiers the digest equals the [`AgentScope::digest`] form.
+pub(crate) fn scope_digest(
+    namespace: &str,
+    index_id: &str,
+    prefix: Option<&[u8]>,
+    qualifiers: &[&[u8]],
+) -> u64 {
+    let mut hash = Fnv64::new();
+    hash.field(namespace.as_bytes());
+    hash.field(index_id.as_bytes());
+    match prefix {
+        Some(prefix) => {
+            hash.field(b"prefix");
+            hash.field(prefix);
+        }
+        None => hash.field(b"all"),
+    }
+    for qualifier in qualifiers {
+        hash.field(qualifier);
+    }
+    hash.finish()
 }
 
 /// Opaque resumable pagination cursor bound to one scope.
@@ -146,10 +167,20 @@ impl PageCursor {
 
     /// Validate the cursor belongs to `scope` in `namespace` and return the raw index cursor.
     pub fn resume(&self, namespace: &str, scope: &AgentScope) -> Result<Vec<u8>, RegistryError> {
-        if self.scope_digest != scope.digest(namespace) {
+        self.resume_bound(scope.digest(namespace), &scope.label(), namespace)
+    }
+
+    /// Validate the cursor carries `digest` (a scope bound by [`scope_digest`]) and return the
+    /// raw index cursor; `label` and `namespace` only shape the refusal message.
+    pub(crate) fn resume_bound(
+        &self,
+        digest: u64,
+        label: &str,
+        namespace: &str,
+    ) -> Result<Vec<u8>, RegistryError> {
+        if self.scope_digest != digest {
             return Err(RegistryError::InvalidArgument(format!(
-                "page cursor does not belong to scope '{}' in namespace '{namespace}'",
-                scope.label()
+                "page cursor does not belong to scope '{label}' in namespace '{namespace}'"
             )));
         }
         Ok(self.after.clone())
@@ -276,10 +307,10 @@ impl AgentPage {
 }
 
 /// Deterministic FNV-1a over length-prefixed fields.
-struct Fnv64(u64);
+pub(crate) struct Fnv64(u64);
 
 impl Fnv64 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
 
@@ -290,12 +321,12 @@ impl Fnv64 {
         }
     }
 
-    fn field(&mut self, data: &[u8]) {
+    pub(crate) fn field(&mut self, data: &[u8]) {
         self.bytes(&(data.len() as u64).to_be_bytes());
         self.bytes(data);
     }
 
-    fn finish(&self) -> u64 {
+    pub(crate) fn finish(&self) -> u64 {
         self.0
     }
 }
@@ -405,6 +436,44 @@ mod tests {
             AgentScope::State(Some(AgentState::Up)).digest("ns"),
             AgentScope::State(None).digest("ns")
         );
+    }
+
+    /// The digest as computed before qualifiers existed; cursors issued then must still resume.
+    fn unqualified_digest(namespace: &str, scope: &AgentScope) -> u64 {
+        let mut hash = Fnv64::new();
+        hash.field(namespace.as_bytes());
+        hash.field(scope.index_id().as_bytes());
+        match scope.index_prefix() {
+            Some(prefix) => {
+                hash.field(b"prefix");
+                hash.field(&prefix);
+            }
+            None => hash.field(b"all"),
+        }
+        hash.finish()
+    }
+
+    #[test]
+    fn agent_scope_digests_are_unchanged_by_qualified_scopes() {
+        for scope in [
+            AgentScope::all_nodes(),
+            AgentScope::node("machine-051").unwrap(),
+            AgentScope::State(None),
+            AgentScope::State(Some(AgentState::Up)),
+            AgentScope::Process {
+                pid: 7,
+                creation_filetime: Some(9),
+            },
+        ] {
+            assert_eq!(scope.digest("ns"), unqualified_digest("ns", &scope));
+            let qualified = scope_digest(
+                "ns",
+                scope.index_id(),
+                scope.index_prefix().as_deref(),
+                &[b"q"],
+            );
+            assert_ne!(qualified, scope.digest("ns"));
+        }
     }
 
     #[test]

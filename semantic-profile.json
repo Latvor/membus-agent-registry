@@ -5,6 +5,8 @@
     "process_watcher",
     "kernel_down",
     "lease_fencing",
+    "locality",
+    "zone_of_influence",
     "snapshot",
     "subscription",
     "secondary_index",
@@ -19,7 +21,7 @@
   "layers": [
     {
       "name": "cli",
-      "globs": ["src/cli.rs", "src/bin/**"]
+      "globs": ["src/cli.rs", "src/cli/**", "src/bin/**"]
     },
     {
       "name": "facade",
@@ -28,6 +30,10 @@
     {
       "name": "watcher",
       "globs": ["src/watcher.rs"]
+    },
+    {
+      "name": "locality",
+      "globs": ["src/locality.rs", "src/locality/**"]
     },
     {
       "name": "roster",
@@ -50,11 +56,15 @@
     { "from": "cli", "to": "facade" },
     { "from": "cli", "to": "watcher" },
     { "from": "cli", "to": "roster" },
+    { "from": "cli", "to": "locality" },
     { "from": "cli", "to": "registry" },
     { "from": "cli", "to": "platform" },
     { "from": "cli", "to": "types" },
     { "from": "facade", "to": "watcher" },
     { "from": "facade", "to": "roster" },
+    { "from": "facade", "to": "locality" },
+    { "from": "locality", "to": "registry" },
+    { "from": "locality", "to": "types" },
     { "from": "roster", "to": "registry" },
     { "from": "roster", "to": "types" },
     { "from": "facade", "to": "registry" },
@@ -74,11 +84,20 @@
     { "from": "types", "to": "registry" },
     { "from": "types", "to": "platform" },
     { "from": "types", "to": "roster" },
+    { "from": "types", "to": "locality" },
     { "from": "platform", "to": "cli" },
     { "from": "platform", "to": "facade" },
     { "from": "platform", "to": "watcher" },
     { "from": "platform", "to": "registry" },
     { "from": "platform", "to": "roster" },
+    { "from": "platform", "to": "locality" },
+    { "from": "registry", "to": "locality" },
+    { "from": "roster", "to": "locality" },
+    { "from": "watcher", "to": "locality" },
+    { "from": "locality", "to": "cli" },
+    { "from": "locality", "to": "facade" },
+    { "from": "locality", "to": "watcher" },
+    { "from": "locality", "to": "roster" },
     { "from": "registry", "to": "cli" },
     { "from": "registry", "to": "facade" },
     { "from": "registry", "to": "watcher" },

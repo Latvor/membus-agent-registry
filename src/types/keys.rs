@@ -28,7 +28,7 @@ pub const AGENT_KEY_PREFIX: &[u8] = b"agent/";
 /// Prefix for monotonic lease-generation fence keys (`lease_fence/<hex-resource>`).
 pub const LEASE_FENCE_KEY_PREFIX: &[u8] = b"lease_fence/";
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write as _;
@@ -37,7 +37,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(hex: &str) -> Result<Vec<u8>, RegistryError> {
+pub(super) fn hex_decode(hex: &str) -> Result<Vec<u8>, RegistryError> {
     if !hex.len().is_multiple_of(2) {
         return Err(RegistryError::Corrupt("odd-length hex key".to_owned()));
     }

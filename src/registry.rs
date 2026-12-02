@@ -72,6 +72,11 @@ impl AgentRegistryV2 {
         &self.namespace
     }
 
+    /// Acknowledgement mode used for ordinary writes.
+    pub fn ack(&self) -> Ack {
+        self.ack
+    }
+
     /// Register or update a live `Host` contribution atomically via `commit_indexed_tx`.
     pub async fn register_host(
         &self,
@@ -623,6 +628,16 @@ impl AgentSnapshot {
 
     pub fn snapshot_seq(&self) -> u64 {
         self.snap.snapshot_seq()
+    }
+
+    /// Registry namespace this snapshot reads.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Underlying pinned Membus snapshot, for layers that read their own keys and indexes.
+    pub(crate) fn membus_snapshot(&self) -> &ClientSnapshot {
+        &self.snap
     }
 
     /// Point-read an agent at this pinned snapshot.

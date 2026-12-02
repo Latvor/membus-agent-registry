@@ -17,9 +17,13 @@
 //! - [`roster`] health ([`AgentRegistryV2::roster_health`]): active/idle/stale/down counts, p95
 //!   heartbeat lag derived from fenced session lease expiry, orphan session detection, and
 //!   CAS-guarded stale eviction ([`AgentRegistryV2::evict_stale`], `DownBasis::LeaseLapsed`).
+//! - [`locality`]: per-agent context locality ([`AgentLocality`]: home neighborhood, recent
+//!   witnessed [`BridgeHop`]s, `locality_ratio`, active [`ZoneOfInfluence`]) and paginated
+//!   Zone-of-Influence collision advisories ([`AgentRegistryV2::collision_advisories`]).
 //! - [`cli`]: Command-line client behind the thin `membus-agent-registry` binary entry point.
 
 pub mod cli;
+pub mod locality;
 pub mod platform;
 pub mod registry;
 pub mod roster;
@@ -32,6 +36,7 @@ pub use platform::{
     native_handle_count, parse_proc_stat_fields, probe_process, OpenProcessError, ProcessHandle,
     ProcessProbe,
 };
+pub use locality::MAX_CELL_POSTINGS;
 pub use registry::{AgentRegistryV2, AgentSnapshot, AgentSubscription};
 pub use roster::{
     classify_roster_entry, is_session_resource, nearest_rank_percentile, now_unix_ms,
@@ -43,7 +48,15 @@ pub use types::{
     encode_pid_sort_key, encode_state_prefix, encode_state_sort_key, encode_tag_prefix,
     encode_tag_sort_key, evaluate_headless_policy, evaluate_record_headless_policy,
     is_headless_prohibited_harness, lease_fence_key, lease_fence_resource, node_lease_resource,
-    validate_node_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
+    validate_node_id, bridge_edge_id, build_locality_index_mutations, decode_locality_agent_id,
+    encode_locality_prefix, encode_locality_sort_key, locality_key, overlap_basis_points,
+    validate_locality_id, zone_overlap, AgentLocality, BridgeEdgeRef, BridgeHop, BridgeHopClaim,
+    BridgeWitnessGraph, CollisionAdvisory, CollisionAdvisoryPage, CollisionScope, LocalityPage,
+    LocalityScope, LocalitySummary, VersionedLocality, WitnessedEdge, ZoneCellPosting,
+    ZoneOfInfluence, ZoneOverlap, BASIS_POINTS, IDX_LOCALITY_BY_HOME, IDX_ZONE_BY_CELL,
+    IDX_ZONE_BY_HOME, LOCALITY_KEY_PREFIX, LOCALITY_PROTOCOL_VERSION, MAX_HOP_TEXT_BYTES,
+    MAX_LOCALITY_ID_BYTES, MAX_RECENT_BRIDGE_HOPS, MAX_ZONE_CELLS, MAX_ZONE_CELL_WEIGHT,
+    AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
     AgentScope, AgentSummary, CallerExitCustody, ComputeContinuation, ComputeTaskRef, DownBasis, EventKind,
     HeadlessPolicy, PageCoverage, PageCursor, ProcessIdentity, RegisterRequest, RegistrationEntry, RegistrationKind,
     RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent, AGENT_KEY_PREFIX,

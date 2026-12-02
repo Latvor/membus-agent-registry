@@ -48,6 +48,10 @@ pub enum RegistryError {
     #[error("corrupt stored record: {0}")]
     Corrupt(String),
 
+    /// A claimed cross-neighborhood bridge edge or membership is absent from the witness graph.
+    #[error("unwitnessed bridge hop: {0}")]
+    Unwitnessed(String),
+
     #[error("membus error: {0}")]
     Membus(#[from] MembusError),
 }

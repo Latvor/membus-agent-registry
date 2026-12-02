@@ -9,7 +9,10 @@ mod compute;
 mod error;
 mod headless_eligibility;
 mod keys;
+mod locality;
+mod locality_paging;
 mod paging;
+mod zone;
 
 pub(crate) use compute::validate_compute_references;
 pub use compute::{CallerExitCustody, ComputeContinuation, ComputeTaskRef};
@@ -21,6 +24,22 @@ pub use headless_eligibility::{
 pub use error::RegistryError;
 
 pub use paging::{AgentPage, AgentScope, PageCoverage, PageCursor};
+
+pub use locality::{
+    bridge_edge_id, build_locality_index_mutations, decode_locality_agent_id,
+    encode_locality_prefix, encode_locality_sort_key, locality_key, validate_locality_id,
+    AgentLocality, BridgeEdgeRef, BridgeHop, BridgeHopClaim, BridgeWitnessGraph, LocalitySummary,
+    VersionedLocality, WitnessedEdge, ZoneCellPosting, IDX_LOCALITY_BY_HOME, IDX_ZONE_BY_CELL,
+    IDX_ZONE_BY_HOME, LOCALITY_KEY_PREFIX, LOCALITY_PROTOCOL_VERSION, MAX_HOP_TEXT_BYTES,
+    MAX_LOCALITY_ID_BYTES, MAX_RECENT_BRIDGE_HOPS,
+};
+pub use locality_paging::{
+    CollisionAdvisory, CollisionAdvisoryPage, CollisionScope, LocalityPage, LocalityScope,
+};
+pub use zone::{
+    overlap_basis_points, zone_overlap, ZoneOfInfluence, ZoneOverlap, BASIS_POINTS,
+    MAX_ZONE_CELLS, MAX_ZONE_CELL_WEIGHT,
+};
 
 pub use keys::{
     agent_key, build_index_mutations, canonical_tag_value, decode_agent_id, encode_pid_prefix,
