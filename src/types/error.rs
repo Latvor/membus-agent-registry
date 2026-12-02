@@ -1,0 +1,86 @@
+//! Unified registry error type and its mapping from Membus errors.
+
+use membus::MembusError;
+use thiserror::Error;
+
+/// Unified error type returned by `membus-agent-registry` operations.
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("agent or registration not found: {0}")]
+    NotFound(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("process unknown or inaccessible: {0}")]
+    ProcessUnknown(String),
+
+    #[error("capacity exceeded: {0}")]
+    Capacity(String),
+
+    #[error(
+        "subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}"
+    )]
+    Gap {
+        earliest_available_seq: u64,
+        current_epoch: u64,
+    },
+
+    #[error(
+        "lease '{resource}' held by '{holder}' (generation {generation}, expires {expires_at_ms})"
+    )]
+    LeaseHeld {
+        resource: String,
+        holder: String,
+        generation: u64,
+        expires_at_ms: u64,
+    },
+
+    #[error("lease fence publication failed ({fence}); grant release failed ({release})")]
+    LeaseFenceCleanup {
+        fence: Box<RegistryError>,
+        release: Box<RegistryError>,
+    },
+
+    #[error("corrupt stored record: {0}")]
+    Corrupt(String),
+
+    #[error("membus error: {0}")]
+    Membus(#[from] MembusError),
+}
+
+impl RegistryError {
+    /// Map a [`MembusError`] into the most specific [`RegistryError`] variant.
+    pub fn from_membus(err: MembusError) -> Self {
+        match err {
+            MembusError::Conflict { .. } | MembusError::TxConflict(_) => {
+                Self::Conflict(err.to_string())
+            }
+            MembusError::Gap {
+                earliest_available_seq,
+                current_epoch,
+            } => Self::Gap {
+                earliest_available_seq,
+                current_epoch,
+            },
+            MembusError::LeaseHeld {
+                resource,
+                holder,
+                generation,
+                expires_at_ms,
+            } => Self::LeaseHeld {
+                resource,
+                holder,
+                generation,
+                expires_at_ms,
+            },
+            MembusError::NotFound(msg) => Self::NotFound(msg),
+            MembusError::InvalidArgument(msg) => Self::InvalidArgument(msg),
+            MembusError::Corruption(msg) => Self::Corrupt(msg),
+            other => Self::Membus(other),
+        }
+    }
+}

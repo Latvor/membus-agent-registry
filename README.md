@@ -37,6 +37,17 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
   event (zero busy-polling), closes handles immediately on exit or shutdown, and
   publishes `kernel-down` via `commit_indexed_tx`. Inaccessible processes never
   produce false down transitions.
+- **Roster Health & Stale Eviction (`roster_health`, `evict_stale`):** A lease-bound
+  agent heartbeats by renewing its fenced session lease with a fixed TTL. One pinned
+  snapshot of agent records and `lease_fence/` keys, plus one concurrent inspection
+  per distinct session resource, yields a compact `RosterHealth`: active, idle,
+  stale and down counts, p95 and maximum heartbeat lag
+  (`now - (expires_at_ms - ttl)`), and orphan sessions. An orphan session is a live
+  registry-fenced lease that no live record binds and whose holder is not a live
+  agent; `node/` machine heartbeats are excluded. `evict_stale` marks stale records
+  down with `DownBasis::LeaseLapsed` under per-record CAS. A lapsed generation
+  never revives, so a record that re-registered after the snapshot is skipped. The
+  CLI exposes both as `roster-health` and `evict-stale`.
 
 ## Layout
 
@@ -45,6 +56,11 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - `src/types.rs` — `AgentRecord`, `RegistrationEntry`, `ProcessIdentity`,
   validation rules, and ordered secondary-index key encoders.
 - `src/registry.rs` — `AgentRegistryV2`, `AgentSnapshot`, and `AgentSubscription`.
+- `src/roster.rs` — roster health survey and CAS-guarded stale eviction, layered
+  above the registry and using only its public client and snapshot API.
+- `src/roster/projection.rs` — `RosterPolicy`, `RosterHealth`, and the pure roster
+  projection.
+- `src/types/error.rs` — `RegistryError` and its Membus error mapping.
 - `src/platform.rs` — slim Win32 kernel process handle, `GetProcessTimes`, and
   blocking `WaitForMultipleObjects` primitives (with safe non-Windows fallback).
 - `src/watcher.rs` — bounded sharded `ProcessWatcher` publishing `kernel-down`.
@@ -53,6 +69,8 @@ cache, subscription table, or 20 ms polling loop. Callers talk directly to a
 - `src/bin/membus-agent-registry.rs` — thin binary entry point calling `cli::main`.
 - `tests/v2_integration.rs` — self-contained integration suite against an
   ephemeral in-process `membus` v2 server.
+- `tests/roster_burst.rs` — 50, 80 and 120 agent burst of fenced registration,
+  heartbeats, role claims, exits, health projection and eviction with zero conflicts.
 
 ## Headless eligibility
 

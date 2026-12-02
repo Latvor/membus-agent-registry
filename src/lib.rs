@@ -14,11 +14,15 @@
 //! - [`ProcessWatcher`]: Event-driven Win32 kernel process watcher (`OpenProcess` +
 //!   `GetProcessTimes` anti-PID-reuse + blocking `WaitForMultipleObjects` — zero polling,
 //!   zero leaked handles) publishing `kernel-down` via `commit_indexed_tx`.
+//! - [`roster`] health ([`AgentRegistryV2::roster_health`]): active/idle/stale/down counts, p95
+//!   heartbeat lag derived from fenced session lease expiry, orphan session detection, and
+//!   CAS-guarded stale eviction ([`AgentRegistryV2::evict_stale`], `DownBasis::LeaseLapsed`).
 //! - [`cli`]: Command-line client behind the thin `membus-agent-registry` binary entry point.
 
 pub mod cli;
 pub mod platform;
 pub mod registry;
+pub mod roster;
 pub mod types;
 pub mod watcher;
 
@@ -29,20 +33,25 @@ pub use platform::{
     ProcessProbe,
 };
 pub use registry::{AgentRegistryV2, AgentSnapshot, AgentSubscription};
+pub use roster::{
+    classify_roster_entry, is_session_resource, nearest_rank_percentile, now_unix_ms,
+    project_roster, OrphanSession, RosterEviction, RosterHealth, RosterPolicy, RosterStatus,
+    HEARTBEAT_LAG_PERCENTILE,
+};
 pub use types::{
     agent_key, build_index_mutations, canonicalize_harness, decode_agent_id, encode_pid_prefix,
     encode_pid_sort_key, encode_state_prefix, encode_state_sort_key, encode_tag_prefix,
     encode_tag_sort_key, evaluate_headless_policy, evaluate_record_headless_policy,
-    is_headless_prohibited_harness, lease_fence_key, node_lease_resource, validate_node_id,
-    AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState, AgentSummary,
-    CallerExitCustody, ComputeContinuation, ComputeTaskRef, DownBasis, EventKind, HeadlessPolicy,
-    ProcessIdentity, RegisterRequest, RegistrationEntry, RegistrationKind, RegistryError,
-    ResyncSnapshot, UnregisterRequest, VersionedAgent, AGENT_KEY_PREFIX, DEFAULT_NAMESPACE,
-    DEFAULT_PAGE_LIMIT, HEADLESS_POLICY_VERSION, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
-    LEASE_FENCE_KEY_PREFIX, MAX_CODEC_ID_BYTES, MAX_HARNESS_BYTES, MAX_ID_BYTES, MAX_NODE_ID_BYTES,
-    MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, MAX_REGISTRATION_ID_BYTES, MAX_SOCKET_BYTES,
-    MAX_TAGS_BYTES, MAX_TAG_INDEX_ENTRIES, NODE_ID_TAG_KEY, NODE_LEASE_RESOURCE_PREFIX,
-    PROTOCOL_VERSION,
+    is_headless_prohibited_harness, lease_fence_key, lease_fence_resource, node_lease_resource,
+    validate_node_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentState,
+    AgentSummary, CallerExitCustody, ComputeContinuation, ComputeTaskRef, DownBasis, EventKind,
+    HeadlessPolicy, ProcessIdentity, RegisterRequest, RegistrationEntry, RegistrationKind,
+    RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent, AGENT_KEY_PREFIX,
+    DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, HEADLESS_POLICY_VERSION, IDX_BY_PID, IDX_BY_STATE,
+    IDX_BY_TAG, LEASE_FENCE_KEY_PREFIX, MAX_CODEC_ID_BYTES, MAX_HARNESS_BYTES, MAX_ID_BYTES,
+    MAX_NODE_ID_BYTES, MAX_PAGE_LIMIT, MAX_REGISTRATIONS_PER_AGENT, MAX_REGISTRATION_ID_BYTES,
+    MAX_SOCKET_BYTES, MAX_TAGS_BYTES, MAX_TAG_INDEX_ENTRIES, NODE_ID_TAG_KEY,
+    NODE_LEASE_RESOURCE_PREFIX, PROTOCOL_VERSION,
 };
 pub use watcher::{
     ProcessWatcher, WatcherConfig, WatcherStats, DEFAULT_MAX_AGENTS_PER_PROCESS,

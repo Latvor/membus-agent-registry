@@ -1510,8 +1510,15 @@ async fn real_child_process_watcher_publishes_kernel_down_with_zero_handle_leak(
     assert!(stats_before_shutdown.published_downs >= 3);
     watcher.shutdown().await;
 
-    let handles_after = native_handle_count();
-    // Allow minor Tokio runtime / socket jitter, but no persistent handle leak.
+    // Allow minor Tokio runtime / socket jitter, but no persistent handle leak. Sibling
+    // tests in this binary open and close sockets and stores concurrently, so wait for
+    // their transient handles to drain; a leaked watcher handle never drains.
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut handles_after = native_handle_count();
+    while handles_after > handles_baseline + 16 && std::time::Instant::now() < settle_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handles_after = native_handle_count();
+    }
     assert!(
         handles_after <= handles_baseline + 16,
         "handle leak detected: baseline={handles_baseline}, after={handles_after}"

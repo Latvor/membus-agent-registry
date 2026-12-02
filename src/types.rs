@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use membus::{MembusError, SignalKind};
+use membus::SignalKind;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 mod compute;
+mod error;
 mod headless_eligibility;
 mod keys;
 
@@ -17,11 +17,13 @@ pub use headless_eligibility::{
     canonicalize_harness, is_headless_prohibited_harness, HEADLESS_POLICY_VERSION,
 };
 
+pub use error::RegistryError;
+
 pub use keys::{
     agent_key, build_index_mutations, canonical_tag_value, decode_agent_id, encode_pid_prefix,
     encode_pid_sort_key, encode_state_prefix, encode_state_sort_key, encode_tag_prefix,
-    encode_tag_sort_key, lease_fence_key, AGENT_KEY_PREFIX, IDX_BY_PID, IDX_BY_STATE, IDX_BY_TAG,
-    LEASE_FENCE_KEY_PREFIX, MAX_TAG_INDEX_ENTRIES, MAX_TAG_VAL_BYTES,
+    encode_tag_sort_key, lease_fence_key, lease_fence_resource, AGENT_KEY_PREFIX, IDX_BY_PID,
+    IDX_BY_STATE, IDX_BY_TAG, LEASE_FENCE_KEY_PREFIX, MAX_TAG_INDEX_ENTRIES, MAX_TAG_VAL_BYTES,
 };
 
 /// Protocol version recorded in persisted [`AgentRecord`] values.
@@ -177,84 +179,6 @@ pub const MAX_PAGE_LIMIT: usize = 256;
 /// Default page size when caller passes 0 or omits a limit.
 pub const DEFAULT_PAGE_LIMIT: usize = 64;
 
-/// Unified error type returned by `membus-agent-registry` operations.
-#[derive(Debug, Error)]
-pub enum RegistryError {
-    #[error("invalid argument: {0}")]
-    InvalidArgument(String),
-
-    #[error("agent or registration not found: {0}")]
-    NotFound(String),
-
-    #[error("conflict: {0}")]
-    Conflict(String),
-
-    #[error("process unknown or inaccessible: {0}")]
-    ProcessUnknown(String),
-
-    #[error("capacity exceeded: {0}")]
-    Capacity(String),
-
-    #[error("subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}")]
-    Gap {
-        earliest_available_seq: u64,
-        current_epoch: u64,
-    },
-
-    #[error("lease '{resource}' held by '{holder}' (generation {generation}, expires {expires_at_ms})")]
-    LeaseHeld {
-        resource: String,
-        holder: String,
-        generation: u64,
-        expires_at_ms: u64,
-    },
-
-    #[error("lease fence publication failed ({fence}); grant release failed ({release})")]
-    LeaseFenceCleanup {
-        fence: Box<RegistryError>,
-        release: Box<RegistryError>,
-    },
-
-    #[error("corrupt stored record: {0}")]
-    Corrupt(String),
-
-    #[error("membus error: {0}")]
-    Membus(#[from] MembusError),
-}
-
-impl RegistryError {
-    /// Map a [`MembusError`] into the most specific [`RegistryError`] variant.
-    pub fn from_membus(err: MembusError) -> Self {
-        match err {
-            MembusError::Conflict { .. } | MembusError::TxConflict(_) => {
-                Self::Conflict(err.to_string())
-            }
-            MembusError::Gap {
-                earliest_available_seq,
-                current_epoch,
-            } => Self::Gap {
-                earliest_available_seq,
-                current_epoch,
-            },
-            MembusError::LeaseHeld {
-                resource,
-                holder,
-                generation,
-                expires_at_ms,
-            } => Self::LeaseHeld {
-                resource,
-                holder,
-                generation,
-                expires_at_ms,
-            },
-            MembusError::NotFound(msg) => Self::NotFound(msg),
-            MembusError::InvalidArgument(msg) => Self::InvalidArgument(msg),
-            MembusError::Corruption(msg) => Self::Corrupt(msg),
-            other => Self::Membus(other),
-        }
-    }
-}
-
 /// Exact OS process identity resistant to PID reuse via kernel creation timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProcessIdentity {
@@ -324,6 +248,8 @@ pub enum DownBasis {
     KernelWaitExactIdentity,
     KernelCreationTimeMismatch,
     KernelProcessAbsent,
+    /// The fenced session lease bound to the record expired, was released, or was superseded.
+    LeaseLapsed,
 }
 
 impl DownBasis {

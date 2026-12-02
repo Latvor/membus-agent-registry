@@ -11,6 +11,7 @@ use membus::{Client, Endpoint};
 
 use crate::platform::inspect_live_pid;
 use crate::registry::AgentRegistryV2;
+use crate::roster::RosterPolicy;
 use crate::types::{
     AgentState, ProcessIdentity, RegisterRequest, UnregisterRequest, DEFAULT_NAMESPACE,
     DEFAULT_PAGE_LIMIT,
@@ -32,6 +33,8 @@ Commands:
   by-tag <key> [--value V] [--limit N]
   counts
   inspect-lease <resource>
+  roster-health --heartbeat-ttl-ms MS [--idle-after-ms MS]
+  evict-stale --heartbeat-ttl-ms MS [--idle-after-ms MS]
 
 Registration options:
   --creation-filetime U64  --registration-id ID  --socket S  --codec-id C  --tags-json JSON
@@ -198,6 +201,48 @@ async fn register(
     serde_json::to_value(res).map_err(|e| e.to_string())
 }
 
+fn parse_roster_policy(tail: &[String]) -> Result<RosterPolicy, String> {
+    let mut ttl = None;
+    let mut idle_after = None;
+    let mut i = 0;
+    while i < tail.len() {
+        let flag = tail[i].as_str();
+        let val = tail
+            .get(i + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        let ms = val
+            .parse::<u64>()
+            .map_err(|_| format!("{flag} must be an unsigned integer"))?;
+        match flag {
+            "--heartbeat-ttl-ms" => ttl = Some(ms),
+            "--idle-after-ms" => idle_after = Some(ms),
+            other => return Err(format!("unknown option '{other}'")),
+        }
+        i += 2;
+    }
+    let mut policy = RosterPolicy::new(ttl.ok_or("--heartbeat-ttl-ms is required")?);
+    if let Some(ms) = idle_after {
+        policy.idle_after_ms = ms;
+    }
+    policy.validate().map_err(|e| e.to_string())?;
+    Ok(policy)
+}
+
+async fn roster(
+    reg: &AgentRegistryV2,
+    cmd: &str,
+    tail: &[String],
+) -> Result<serde_json::Value, String> {
+    let policy = parse_roster_policy(tail)?;
+    if cmd == "evict-stale" {
+        let eviction = reg.evict_stale(policy).await.map_err(|e| e.to_string())?;
+        serde_json::to_value(eviction).map_err(|e| e.to_string())
+    } else {
+        let health = reg.roster_health(policy).await.map_err(|e| e.to_string())?;
+        serde_json::to_value(health).map_err(|e| e.to_string())
+    }
+}
+
 async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
     let client = Client::connect(&cli.endpoint)
         .await
@@ -209,6 +254,7 @@ async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
 
     match cmd {
         "register" | "register-launcher" => register(&reg, cmd, tail).await,
+        "roster-health" | "evict-stale" => roster(&reg, cmd, tail).await,
         "unregister" => {
             if tail.len() < 2 {
                 return Err("unregister requires <id> <pid>".to_owned());
@@ -385,6 +431,21 @@ mod cli_tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn roster_policy_requires_ttl_and_bounds_idle_threshold() {
+        let parse = |items: &[&str]| parse_roster_policy(&s(items));
+        let policy = parse(&["--heartbeat-ttl-ms", "3000"]).unwrap();
+        assert_eq!(policy.heartbeat_ttl_ms, 3000);
+        assert_eq!(policy.idle_after_ms, 1500);
+        let policy = parse(&["--heartbeat-ttl-ms", "3000", "--idle-after-ms", "900"]).unwrap();
+        assert_eq!(policy.idle_after_ms, 900);
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--heartbeat-ttl-ms", "0"]).is_err());
+        assert!(parse(&["--heartbeat-ttl-ms", "10", "--idle-after-ms", "11"]).is_err());
+        assert!(parse(&["--heartbeat-ttl-ms"]).is_err());
+        assert!(parse(&["--bogus", "1"]).is_err());
     }
 
     #[test]

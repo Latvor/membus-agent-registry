@@ -93,6 +93,16 @@ pub fn lease_fence_key(resource: &str) -> Result<Vec<u8>, RegistryError> {
     Ok(out)
 }
 
+/// Decode the lease resource named by a `lease_fence/<hex-resource>` key.
+pub fn lease_fence_resource(key: &[u8]) -> Result<String, RegistryError> {
+    let hex = key
+        .strip_prefix(LEASE_FENCE_KEY_PREFIX)
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .ok_or_else(|| RegistryError::Corrupt("invalid lease fence key".to_owned()))?;
+    String::from_utf8(hex_decode(hex)?)
+        .map_err(|_| RegistryError::Corrupt("lease fence resource is not UTF-8".to_owned()))
+}
+
 /// Encode `idx_ord("by_pid")` sort key: `(pid_be: 4B, creation_be: 8B, id_bytes)`.
 pub fn encode_pid_sort_key(pid: u32, creation_filetime: u64, id: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + id.len());

@@ -30,6 +30,10 @@
       "globs": ["src/watcher.rs"]
     },
     {
+      "name": "roster",
+      "globs": ["src/roster.rs", "src/roster/**"]
+    },
+    {
       "name": "registry",
       "globs": ["src/registry.rs", "src/registry/**"]
     },
@@ -45,10 +49,14 @@
   "allowed_edges": [
     { "from": "cli", "to": "facade" },
     { "from": "cli", "to": "watcher" },
+    { "from": "cli", "to": "roster" },
     { "from": "cli", "to": "registry" },
     { "from": "cli", "to": "platform" },
     { "from": "cli", "to": "types" },
     { "from": "facade", "to": "watcher" },
+    { "from": "facade", "to": "roster" },
+    { "from": "roster", "to": "registry" },
+    { "from": "roster", "to": "types" },
     { "from": "facade", "to": "registry" },
     { "from": "facade", "to": "platform" },
     { "from": "facade", "to": "types" },
@@ -65,15 +73,22 @@
     { "from": "types", "to": "watcher" },
     { "from": "types", "to": "registry" },
     { "from": "types", "to": "platform" },
+    { "from": "types", "to": "roster" },
     { "from": "platform", "to": "cli" },
     { "from": "platform", "to": "facade" },
     { "from": "platform", "to": "watcher" },
     { "from": "platform", "to": "registry" },
+    { "from": "platform", "to": "roster" },
     { "from": "registry", "to": "cli" },
     { "from": "registry", "to": "facade" },
     { "from": "registry", "to": "watcher" },
+    { "from": "registry", "to": "roster" },
+    { "from": "roster", "to": "cli" },
+    { "from": "roster", "to": "facade" },
+    { "from": "roster", "to": "watcher" },
     { "from": "watcher", "to": "cli" },
     { "from": "watcher", "to": "facade" },
+    { "from": "watcher", "to": "roster" },
     { "from": "facade", "to": "cli" }
   ],
   "budgets": {
