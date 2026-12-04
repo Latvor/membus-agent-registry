@@ -6,11 +6,15 @@
 //! atomically through [`AgentRegistryV2::publish_kernel_down`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use tokio::sync::mpsc;
+use membus::{Ack, Client, MembusError};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::platform::{
     native_handle_count, wait_for_any, OpenProcessError, ProcessHandle, WaitResult, WakeEvent,
@@ -25,12 +29,15 @@ pub const DEFAULT_MAX_WATCHED_PROCESSES: usize = 2000;
 /// Default upper bound on agent IDs attached to a single OS process identity.
 pub const DEFAULT_MAX_AGENTS_PER_PROCESS: usize = 256;
 
-const EXIT_CHANNEL_CAPACITY: usize = 1024;
-const MAX_PUBLISH_ATTEMPTS: usize = 5;
+const IMMEDIATE_EXIT_CAPACITY: usize = 2048;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(10);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MEMBUS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration bounds for [`ProcessWatcher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatcherConfig {
+    /// Bound on active watches plus their undelivered exit notices.
     pub max_watched_processes: usize,
     pub max_agents_per_process: usize,
 }
@@ -56,11 +63,16 @@ pub struct WatcherStats {
     pub native_handle_count: u32,
 }
 
-#[derive(Debug)]
 struct ExitNotice {
     identity: ProcessIdentity,
-    agent_ids: Vec<String>,
+    agent_ids: VecDeque<String>,
     basis: DownBasis,
+    slot: ExitSlot,
+}
+
+enum ExitSlot {
+    Watched,
+    Immediate { _permit: OwnedSemaphorePermit },
 }
 
 enum ShardCmd {
@@ -86,6 +98,7 @@ struct SharedRouter {
     /// Reverse lookup `agent_id -> watched identities` for O(k) unwatch.
     by_agent: BTreeMap<String, BTreeSet<ProcessIdentity>>,
     shards: Vec<Shard>,
+    pending_exits: usize,
     shutdown: bool,
 }
 
@@ -133,7 +146,7 @@ impl SharedRouter {
         if self.attach_existing(identity, agent_id, config.max_agents_per_process)? {
             return Ok(true);
         }
-        if self.by_identity.len() >= config.max_watched_processes {
+        if self.by_identity.len() + self.pending_exits >= config.max_watched_processes {
             return Err(RegistryError::Capacity(format!(
                 "watched process limit {} reached",
                 config.max_watched_processes
@@ -142,11 +155,13 @@ impl SharedRouter {
         Ok(false)
     }
 
-    fn detach_exited(&mut self, shard_idx: usize, identity: ProcessIdentity) -> Vec<String> {
+    fn detach_exited(
+        &mut self,
+        shard_idx: usize,
+        identity: ProcessIdentity,
+    ) -> Option<ExitNotice> {
         // Only decrement the shard count if unwatch did not already remove this identity.
-        let Some((_, agents)) = self.by_identity.remove(&identity) else {
-            return Vec::new();
-        };
+        let (_, agents) = self.by_identity.remove(&identity)?;
         if let Some(shard) = self.shards.get_mut(shard_idx) {
             shard.count = shard.count.saturating_sub(1);
         }
@@ -158,7 +173,14 @@ impl SharedRouter {
                 }
             }
         }
-        agents.into_iter().collect()
+        // Transfer the watch's capacity slot to its pending notification.
+        self.pending_exits += 1;
+        Some(ExitNotice {
+            identity,
+            agent_ids: agents.into_iter().collect(),
+            basis: DownBasis::KernelWaitExactIdentity,
+            slot: ExitSlot::Watched,
+        })
     }
 }
 
@@ -167,8 +189,8 @@ pub struct ProcessWatcher {
     config: WatcherConfig,
     router: Arc<Mutex<SharedRouter>>,
     counters: Arc<Counters>,
-    exit_tx: mpsc::Sender<ExitNotice>,
-    reconcile_tx: mpsc::Sender<ExitNotice>,
+    exit_tx: mpsc::UnboundedSender<ExitNotice>,
+    immediate_slots: Arc<Semaphore>,
     shutdown_flag: Arc<AtomicBool>,
     publisher_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -176,79 +198,60 @@ pub struct ProcessWatcher {
 impl ProcessWatcher {
     /// Spawn a new bounded [`ProcessWatcher`] publishing `kernel-down` events via `registry`.
     ///
-    /// Must be called inside a Tokio runtime context.
+    /// Must be called inside a Tokio runtime context. Use
+    /// [`Self::spawn_with_reconnect`] if a lost Membus transport must be reopened.
     pub fn spawn(registry: AgentRegistryV2, config: WatcherConfig) -> Result<Self, RegistryError> {
+        Self::spawn_with_reconnect(registry, config, || async { Err(MembusError::Closed) })
+    }
+
+    /// Spawn a watcher that can reopen a closed Membus connection while draining exits.
+    ///
+    /// The connector must return a client for the same Membus resident with any required
+    /// authentication already applied. Pending exits live until resolved within the Tokio
+    /// runtime, including during watcher shutdown.
+    pub fn spawn_with_reconnect<F, Fut>(
+        registry: AgentRegistryV2,
+        config: WatcherConfig,
+        reconnect: F,
+    ) -> Result<Self, RegistryError>
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Client, MembusError>> + Send + 'static,
+    {
         if config.max_watched_processes == 0 || config.max_agents_per_process == 0 {
             return Err(RegistryError::InvalidArgument(
                 "watcher capacity limits must be non-zero".to_owned(),
             ));
         }
 
-        let (exit_tx, mut exit_rx) = mpsc::channel::<ExitNotice>(EXIT_CHANNEL_CAPACITY);
-        let (reconcile_tx, mut reconcile_rx) = mpsc::channel::<ExitNotice>(EXIT_CHANNEL_CAPACITY);
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        let router = Arc::new(Mutex::new(SharedRouter {
+            by_identity: BTreeMap::new(),
+            by_agent: BTreeMap::new(),
+            shards: Vec::new(),
+            pending_exits: 0,
+            shutdown: false,
+        }));
         let counters = Arc::new(Counters {
             closed_handles: AtomicU64::new(0),
             published_downs: AtomicU64::new(0),
             wait_errors: AtomicU64::new(0),
         });
-        let pub_counters = Arc::clone(&counters);
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let pub_shutdown = Arc::clone(&shutdown_flag);
-
-        let publisher_task = tokio::spawn(async move {
-            loop {
-                let notice = tokio::select! {
-                    Some(notice) = exit_rx.recv() => notice,
-                    Some(notice) = reconcile_rx.recv() => notice,
-                    else => break,
-                };
-                for agent_id in notice.agent_ids {
-                    let mut attempt = 0usize;
-                    let mut backoff_ms = 10u64;
-                    loop {
-                        attempt += 1;
-                        match registry
-                            .publish_kernel_down(&agent_id, notice.identity, notice.basis)
-                            .await
-                        {
-                            Ok(Some(_)) => {
-                                pub_counters.published_downs.fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            Ok(None) => break,
-                            Err(
-                                RegistryError::InvalidArgument(_) | RegistryError::Corrupt(_),
-                            ) => {
-                                pub_counters.wait_errors.fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            Err(_) if attempt < MAX_PUBLISH_ATTEMPTS && !pub_shutdown.load(Ordering::Acquire) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
-                                    .await;
-                                backoff_ms = (backoff_ms * 2).min(200);
-                            }
-                            Err(_) => {
-                                pub_counters.wait_errors.fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let publisher_task = tokio::spawn(publish_exits(
+            registry.with_ack(Ack::Flush),
+            reconnect,
+            exit_rx,
+            Arc::clone(&router),
+            Arc::clone(&counters),
+        ));
 
         Ok(Self {
             config,
-            router: Arc::new(Mutex::new(SharedRouter {
-                by_identity: BTreeMap::new(),
-                by_agent: BTreeMap::new(),
-                shards: Vec::new(),
-                shutdown: false,
-            })),
+            router,
             counters,
             exit_tx,
-            reconcile_tx,
-            shutdown_flag,
+            immediate_slots: Arc::new(Semaphore::new(IMMEDIATE_EXIT_CAPACITY)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             publisher_task: Mutex::new(Some(publisher_task)),
         })
     }
@@ -258,7 +261,7 @@ impl ProcessWatcher {
     /// - If `identity` is already watched, shares its existing kernel handle (zero duplicate handles).
     /// - If the OS proves the process has already exited or the creation timestamp mismatched,
     ///   immediately queues a `kernel-down` publication without retaining a handle.
-    ///   If both bounded publication queues are full, returns `RegistryError::Capacity`;
+    ///   If all immediate publication slots are in use, returns `RegistryError::Capacity`;
     ///   the caller can retry the same process identity.
     /// - If the process is inaccessible (e.g., access denied), returns
     ///   [`RegistryError::ProcessUnknown`] and never publishes a false down.
@@ -455,7 +458,9 @@ impl ProcessWatcher {
         }
     }
 
-    /// Gracefully stop all kernel wait shard threads, close all OS handles, and drain pending publications.
+    /// Stop all kernel wait shards, close their handles, and await all pending publications.
+    ///
+    /// If Membus is unavailable, this waits for it to recover.
     pub async fn shutdown(self) {
         self.stop_shards();
         let task = self
@@ -463,7 +468,7 @@ impl ProcessWatcher {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        // Drop both senders so the publisher drains both queues and terminates.
+        // Closing the sender lets the publisher terminate once all admitted exits are resolved.
         drop(self);
         if let Some(handle) = task {
             let _ = handle.await;
@@ -477,8 +482,6 @@ impl ProcessWatcher {
                 return;
             };
             router.shutdown = true;
-            router.by_identity.clear();
-            router.by_agent.clear();
             let mut out = Vec::with_capacity(router.shards.len());
             for shard in &mut router.shards {
                 if let Ok(mut q) = shard.cmds.lock() {
@@ -495,6 +498,10 @@ impl ProcessWatcher {
         for j in joins {
             let _ = j.join();
         }
+        if let Ok(mut router) = self.router.lock() {
+            router.by_identity.clear();
+            router.by_agent.clear();
+        }
     }
 
     fn dispatch_exit(
@@ -503,40 +510,101 @@ impl ProcessWatcher {
         agent_id: &str,
         basis: DownBasis,
     ) -> Result<(), RegistryError> {
-        use mpsc::error::TrySendError;
-
-        let notice = ExitNotice {
-            identity,
-            agent_ids: vec![agent_id.to_owned()],
-            basis,
-        };
-        let result = match self.exit_tx.try_send(notice) {
-            Err(TrySendError::Full(notice)) => self.reconcile_tx.try_send(notice),
-            result => result,
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => {
+        let permit = Arc::clone(&self.immediate_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
                 self.counters.wait_errors.fetch_add(1, Ordering::Relaxed);
-                Err(match error {
-                    TrySendError::Full(_) => {
-                        RegistryError::Capacity("exit reconciliation queue is full".to_owned())
-                    }
-                    TrySendError::Closed(_) => {
-                        RegistryError::Conflict("exit publisher is closed".to_owned())
-                    }
-                })
-            }
-        }
+                RegistryError::Capacity("exit reconciliation queue is full".to_owned())
+            })?;
+        self.exit_tx
+            .send(ExitNotice {
+                identity,
+                agent_ids: VecDeque::from([agent_id.to_owned()]),
+                basis,
+                slot: ExitSlot::Immediate { _permit: permit },
+            })
+            .map_err(|_| {
+                self.counters.wait_errors.fetch_add(1, Ordering::Relaxed);
+                RegistryError::Conflict("exit publisher is closed".to_owned())
+            })
     }
 }
 
 impl Drop for ProcessWatcher {
     fn drop(&mut self) {
         self.stop_shards();
-        if let Ok(mut g) = self.publisher_task.lock() {
-            if let Some(handle) = g.take() {
-                handle.abort();
+        // Dropping the join handle leaves the publisher running until its queue drains.
+    }
+}
+
+async fn publish_exits<F, Fut>(
+    mut registry: AgentRegistryV2,
+    reconnect: F,
+    mut exit_rx: mpsc::UnboundedReceiver<ExitNotice>,
+    router: Arc<Mutex<SharedRouter>>,
+    counters: Arc<Counters>,
+) where
+    F: Fn() -> Fut + Send,
+    Fut: Future<Output = Result<Client, MembusError>> + Send,
+{
+    // Each notice owns capacity until Membus acknowledges every matching contribution.
+    // Order retries by deadline so one failing notice cannot block fresh publications.
+    let mut pending: BTreeMap<(Instant, u64), (ExitNotice, Duration)> = BTreeMap::new();
+    let mut sequence = 0u64;
+    let mut ingress_open = true;
+    loop {
+        let deadline = pending.first_key_value().map(|(&(due, _), _)| due);
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                let ((_, order), (mut notice, delay)) = pending.pop_first().unwrap();
+                if registry.client().is_closed() {
+                    if let Ok(Ok(client)) = timeout(MEMBUS_ATTEMPT_TIMEOUT, reconnect()).await {
+                        registry = AgentRegistryV2::new(client, registry.namespace());
+                    }
+                }
+                publish_notice(&registry, &mut notice, &counters).await;
+                if !notice.agent_ids.is_empty() {
+                    pending.insert(
+                        (Instant::now() + delay, order),
+                        (notice, (delay * 2).min(MAX_RETRY_DELAY)),
+                    );
+                } else if matches!(notice.slot, ExitSlot::Watched) {
+                    if let Ok(mut router) = router.lock() {
+                        router.pending_exits -= 1;
+                    }
+                }
+            }
+            notice = exit_rx.recv(), if ingress_open => {
+                if let Some(notice) = notice {
+                    pending.insert((Instant::now(), sequence), (notice, INITIAL_RETRY_DELAY));
+                    sequence += 1;
+                } else {
+                    ingress_open = false;
+                }
+            }
+            else => break,
+        }
+    }
+}
+
+async fn publish_notice(registry: &AgentRegistryV2, notice: &mut ExitNotice, counters: &Counters) {
+    for _ in 0..notice.agent_ids.len() {
+        let agent_id = notice.agent_ids.pop_front().unwrap();
+        let result = timeout(
+            MEMBUS_ATTEMPT_TIMEOUT,
+            registry.publish_kernel_down(&agent_id, notice.identity, notice.basis),
+        )
+        .await;
+        match result {
+            Ok(Ok(Some(_))) => {
+                counters.published_downs.fetch_add(1, Ordering::Relaxed);
+            }
+            // The exact identity is no longer live. This also covers a lost commit reply.
+            Ok(Ok(None)) => {}
+            _ => {
+                counters.wait_errors.fetch_add(1, Ordering::Relaxed);
+                notice.agent_ids.push_back(agent_id);
             }
         }
     }
@@ -547,7 +615,7 @@ fn spawn_shard(
     router: Arc<Mutex<SharedRouter>>,
     counters: Arc<Counters>,
     shutdown_flag: Arc<AtomicBool>,
-    exit_tx: mpsc::Sender<ExitNotice>,
+    exit_tx: mpsc::UnboundedSender<ExitNotice>,
 ) -> Result<Shard, RegistryError> {
     let wake = Arc::new(
         WakeEvent::new()
@@ -587,7 +655,7 @@ fn run_shard_loop(
     router: Arc<Mutex<SharedRouter>>,
     counters: Arc<Counters>,
     shutdown_flag: Arc<AtomicBool>,
-    exit_tx: mpsc::Sender<ExitNotice>,
+    exit_tx: mpsc::UnboundedSender<ExitNotice>,
 ) {
     // Exclusive ownership of all Win32 ProcessHandles lives on this thread, guaranteeing
     // handles are never closed concurrently with `WaitForMultipleObjects`.
@@ -616,25 +684,14 @@ fn run_shard_loop(
                 drop(exited);
                 counters.closed_handles.fetch_add(1, Ordering::Relaxed);
 
-                let agent_ids = {
-                    let Ok(mut r) = router.lock() else {
-                        break;
-                    };
-                    r.detach_exited(shard_idx, identity)
-                };
-
-                if !agent_ids.is_empty()
-                    && !send_exit_notice(
-                        &exit_tx,
-                        &shutdown_flag,
-                        ExitNotice {
-                            identity,
-                            agent_ids,
-                            basis: DownBasis::KernelWaitExactIdentity,
-                        },
-                    )
-                {
+                let Ok(mut router) = router.lock() else {
                     break;
+                };
+                if let Some(notice) = router.detach_exited(shard_idx, identity) {
+                    if exit_tx.send(notice).is_err() {
+                        counters.wait_errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
             Err(_) => {
@@ -690,25 +747,4 @@ fn drain_shard_commands(
         }
     }
     should_exit
-}
-
-// A full publication queue must not keep shutdown blocked on this shard.
-fn send_exit_notice(
-    exit_tx: &mpsc::Sender<ExitNotice>,
-    shutdown_flag: &AtomicBool,
-    mut notice: ExitNotice,
-) -> bool {
-    loop {
-        if shutdown_flag.load(Ordering::Acquire) {
-            return false;
-        }
-        match exit_tx.try_send(notice) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Full(returned)) => {
-                notice = returned;
-                thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-        }
-    }
 }

@@ -640,6 +640,204 @@ async fn immediate_and_sharded_exit_reconcile_after_publisher_queue_saturation()
     timeout(Duration::from_secs(15), watcher.shutdown()).await.unwrap();
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn spawn_exit_test_child() -> std::process::Child {
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new("cmd.exe");
+        child.args(["/D", "/Q", "/C", "set /p fixture="]);
+        child.creation_flags(CREATE_NO_WINDOW);
+        child
+    };
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let mut child = Command::new("sh");
+        child.args(["-c", "read fixture"]);
+        child
+    };
+    child
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn ar1_watched_unleased_exit_retries_after_membus_outage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use membus::protocol::{
+        decode_request, encode_frame_into, encode_response, read_frame, Frame, FrameKind,
+        Request, Response,
+        DEFAULT_MAX_FRAME_BODY,
+    };
+    use membus::MembusError;
+    use membus_agent_registry::{classify_roster_entry, RosterPolicy, RosterStatus};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let env = TestEnv::start().await;
+    let membus::Endpoint::Tcp(addr) = env._server_handle.endpoint() else {
+        panic!("expected TCP fixture");
+    };
+    let mut upstream = TcpStream::connect(addr).await.unwrap();
+    let (stream, mut relay) = tokio::io::duplex(16 * 1024);
+    let unavailable = Arc::new(AtomicBool::new(true));
+    let relay_unavailable = Arc::clone(&unavailable);
+    // Only the watcher's endpoint is faulted. Direct reads verify the real persisted record.
+    let relay_task = tokio::spawn(async move {
+        let mut incoming = Default::default();
+        let mut outgoing = Default::default();
+        let mut upstream_input = Default::default();
+        while let Some(request) = read_frame(&mut relay, &mut incoming, DEFAULT_MAX_FRAME_BODY)
+            .await
+            .unwrap()
+        {
+            let response = if relay_unavailable.load(Ordering::Acquire) {
+                Frame::new(
+                    FrameKind::Response,
+                    request.stream_id,
+                    encode_response(&Response::Error(MembusError::Busy {
+                        retry_after_ms: 10,
+                        reason: "fixture membus outage".into(),
+                    })),
+                )
+            } else {
+                if let Request::CommitIndexedTx { ack, .. } = decode_request(&request.payload).unwrap() {
+                    assert_eq!(ack, membus::Ack::Flush, "kernel-down needs a durable write");
+                }
+                encode_frame_into(&request, &mut outgoing, DEFAULT_MAX_FRAME_BODY).unwrap();
+                upstream.write_all(&outgoing).await.unwrap();
+                outgoing.clear();
+                read_frame(&mut upstream, &mut upstream_input, DEFAULT_MAX_FRAME_BODY)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            encode_frame_into(&response, &mut outgoing, DEFAULT_MAX_FRAME_BODY).unwrap();
+            relay.write_all(&outgoing).await.unwrap();
+            outgoing.clear();
+        }
+    });
+
+    let registry = &env.registry;
+    let client = Client::from_stream(stream, DEFAULT_MAX_FRAME_BODY);
+    let watcher = ProcessWatcher::spawn(
+        AgentRegistryV2::new(client, registry.namespace()).with_ack(membus::Ack::Fast),
+        WatcherConfig::default(),
+    )
+    .unwrap();
+    let id = "unleased-exit-during-outage";
+    let mut child = spawn_exit_test_child();
+    let identity = inspect_live_pid(child.id()).unwrap();
+    let registered = registry.register_host(RegisterRequest::new(id, identity)).await.unwrap();
+    assert!(registered.record.lease_resource.is_none());
+    watcher.watch(id, identity).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let policy = RosterPolicy::new(1_000);
+    timeout(Duration::from_secs(5), async {
+        while watcher.stats().wait_errors == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher should observe the exit while Membus is unavailable");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(watcher.stats().wait_errors >= 5);
+    assert_eq!(watcher.stats().watched_processes, 0);
+    assert_eq!(watcher.stats().published_downs, 0);
+    let during_outage = registry.get(id).await.unwrap().unwrap();
+    assert_eq!(during_outage.record.state, AgentState::Up);
+    assert_eq!(classify_roster_entry(&during_outage.record, None, &policy).0, RosterStatus::Active);
+
+    unavailable.store(false, Ordering::Release);
+    let down = timeout(Duration::from_secs(5), async {
+        loop {
+            let current = registry.get(id).await.unwrap().unwrap();
+            if current.record.state == AgentState::Down {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retained exit should reach Membus after recovery");
+    assert_eq!(down.record.down_basis, Some(DownBasis::KernelWaitExactIdentity));
+
+    // Duplicate exit evidence is acknowledged without another revision.
+    watcher.watch(id, identity).unwrap();
+    timeout(Duration::from_secs(5), watcher.shutdown()).await.unwrap();
+    relay_task.await.unwrap();
+    assert_eq!(registry.get(id).await.unwrap().unwrap(), down);
+    assert_eq!(down.record.last_event, EventKind::KernelDown);
+    assert_eq!(down.record.revision, registered.record.revision + 1);
+    assert_eq!(classify_roster_entry(&down.record, None, &policy).0, RosterStatus::Down);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn ar1_pending_exit_drains_after_membus_connection_is_reopened() {
+    let env = TestEnv::start().await;
+    let (endpoint_tx, endpoint_rx) = tokio::sync::watch::channel(None::<membus::Endpoint>);
+    let watcher = ProcessWatcher::spawn_with_reconnect(
+        env.registry.clone(),
+        WatcherConfig::default(),
+        move || {
+            let endpoint = endpoint_rx.borrow().clone();
+            async move {
+                Client::connect(&endpoint.ok_or(membus::MembusError::Closed)?).await
+            }
+        },
+    )
+    .unwrap();
+    let id = "unleased-exit-during-restart";
+    let mut child = spawn_exit_test_child();
+    let identity = inspect_live_pid(child.id()).unwrap();
+    let registered = env.registry.register_host(RegisterRequest::new(id, identity)).await.unwrap();
+    assert!(registered.record.lease_resource.is_none());
+    watcher.watch(id, identity).unwrap();
+
+    let TestEnv {
+        _dir: dir,
+        storage,
+        _server_handle: server,
+        registry,
+    } = env;
+    server.shutdown_with_timeout(Duration::from_secs(5)).await.unwrap();
+    assert!(registry.client().is_closed() || registry.client().ping().await.is_err());
+    drop(registry);
+    drop(storage);
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while watcher.stats().wait_errors == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher should observe the exit during the restart");
+
+    let mut shutdown = std::pin::pin!(watcher.shutdown());
+    assert!(timeout(Duration::from_millis(450), &mut shutdown).await.is_err());
+    let reopened = TestEnv::start_in(dir, None).await;
+    endpoint_tx.send(Some(reopened._server_handle.endpoint().clone())).unwrap();
+    timeout(Duration::from_secs(5), shutdown).await.unwrap();
+    let down = reopened.registry.get(id).await.unwrap().unwrap();
+    assert_eq!(down.record.state, AgentState::Down);
+    assert_eq!(down.record.last_event, EventKind::KernelDown);
+    assert_eq!(down.record.revision, registered.record.revision + 1);
+}
+
 #[tokio::test]
 async fn atomic_register_transition_cas_and_host_supersession() {
     let env = TestEnv::start().await;
