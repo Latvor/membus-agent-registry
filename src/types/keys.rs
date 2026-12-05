@@ -37,6 +37,10 @@ pub(super) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode lowercase hex written by [`hex_encode`].
+///
+/// Only the canonical spelling is accepted, so every decoded identifier maps back to
+/// exactly the key it was read from and two stored keys can never alias one identifier.
 pub(super) fn hex_decode(hex: &str) -> Result<Vec<u8>, RegistryError> {
     if !hex.len().is_multiple_of(2) {
         return Err(RegistryError::Corrupt("odd-length hex key".to_owned()));
@@ -55,8 +59,9 @@ fn from_hex_nibble(b: u8) -> Result<u8, RegistryError> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(RegistryError::Corrupt("invalid hex byte in key".to_owned())),
+        _ => Err(RegistryError::Corrupt(
+            "invalid or non-canonical hex byte in key".to_owned(),
+        )),
     }
 }
 
@@ -77,12 +82,20 @@ pub fn decode_agent_id(key: &[u8]) -> Result<String, RegistryError> {
     let hex_str = std::str::from_utf8(hex_part)
         .map_err(|_| RegistryError::Corrupt("non-utf8 hex agent key".to_owned()))?;
     let raw = hex_decode(hex_str)?;
-    String::from_utf8(raw).map_err(|_| RegistryError::Corrupt("non-utf8 agent id".to_owned()))
+    let id =
+        String::from_utf8(raw).map_err(|_| RegistryError::Corrupt("non-utf8 agent id".to_owned()))?;
+    validate_id(&id)
+        .map_err(|_| RegistryError::Corrupt("agent key does not name a valid agent id".to_owned()))?;
+    Ok(id)
+}
+
+fn is_valid_lease_resource(resource: &str) -> bool {
+    !resource.is_empty() && resource.len() <= MAX_ID_BYTES && !resource.as_bytes().contains(&0)
 }
 
 /// Encode monotonic lease-generation fence key `lease_fence/<hex_resource>` stored in `CF_KV`.
 pub fn lease_fence_key(resource: &str) -> Result<Vec<u8>, RegistryError> {
-    if resource.is_empty() || resource.len() > MAX_ID_BYTES || resource.as_bytes().contains(&0) {
+    if !is_valid_lease_resource(resource) {
         return Err(RegistryError::InvalidArgument(
             "lease resource must be non-empty UTF-8 without NUL".to_owned(),
         ));
@@ -99,8 +112,14 @@ pub fn lease_fence_resource(key: &[u8]) -> Result<String, RegistryError> {
         .strip_prefix(LEASE_FENCE_KEY_PREFIX)
         .and_then(|rest| std::str::from_utf8(rest).ok())
         .ok_or_else(|| RegistryError::Corrupt("invalid lease fence key".to_owned()))?;
-    String::from_utf8(hex_decode(hex)?)
-        .map_err(|_| RegistryError::Corrupt("lease fence resource is not UTF-8".to_owned()))
+    let resource = String::from_utf8(hex_decode(hex)?)
+        .map_err(|_| RegistryError::Corrupt("lease fence resource is not UTF-8".to_owned()))?;
+    if !is_valid_lease_resource(&resource) {
+        return Err(RegistryError::Corrupt(
+            "lease fence key does not name a valid resource".to_owned(),
+        ));
+    }
+    Ok(resource)
 }
 
 /// Encode `idx_ord("by_pid")` sort key: `(pid_be: 4B, creation_be: 8B, id_bytes)`.

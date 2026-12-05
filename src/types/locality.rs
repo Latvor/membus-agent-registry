@@ -539,8 +539,12 @@ pub fn decode_locality_agent_id(key: &[u8]) -> Result<String, RegistryError> {
         .strip_prefix(LOCALITY_KEY_PREFIX)
         .and_then(|rest| std::str::from_utf8(rest).ok())
         .ok_or_else(|| RegistryError::Corrupt("invalid locality key".to_owned()))?;
-    String::from_utf8(hex_decode(hex)?)
-        .map_err(|_| RegistryError::Corrupt("non-utf8 locality agent id".to_owned()))
+    let id = String::from_utf8(hex_decode(hex)?)
+        .map_err(|_| RegistryError::Corrupt("non-utf8 locality agent id".to_owned()))?;
+    validate_id(&id).map_err(|_| {
+        RegistryError::Corrupt("locality key does not name a valid agent id".to_owned())
+    })?;
+    Ok(id)
 }
 
 /// Ordered key `esc(group) || agent_id` used by the home and cell indexes.
@@ -702,6 +706,11 @@ mod tests {
         let key = locality_key("agent/7").unwrap();
         assert!(key.starts_with(LOCALITY_KEY_PREFIX));
         assert_eq!(decode_locality_agent_id(&key).unwrap(), "agent/7");
+        let hex = key[LOCALITY_KEY_PREFIX.len()..].to_ascii_uppercase();
+        let upper = [LOCALITY_KEY_PREFIX, hex.as_slice()].concat();
+        assert_ne!(upper, key);
+        assert!(decode_locality_agent_id(&upper).is_err());
+        assert!(decode_locality_agent_id(LOCALITY_KEY_PREFIX).is_err());
         let mut locality = AgentLocality::new("agent/7", 2, "west".to_owned(), 5);
         locality.seal(5).unwrap();
         let plain = build_locality_index_mutations(&locality).unwrap();

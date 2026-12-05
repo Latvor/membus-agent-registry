@@ -561,6 +561,13 @@ fn lease_fence_keys_round_trip_resources() {
     assert!(lease_fence_resource(b"agent/00").is_err());
     assert!(lease_fence_resource(b"lease_fence/0").is_err());
     assert!(lease_fence_resource(b"lease_fence/ff").is_err());
+    // Only the canonical spelling written by `lease_fence_key` decodes.
+    let canonical = lease_fence_key("node/host-1").unwrap();
+    let upper = canonical.to_ascii_uppercase();
+    assert_ne!(upper, canonical);
+    assert!(lease_fence_resource(&[b"lease_fence/".as_slice(), &upper[12..]].concat()).is_err());
+    assert!(lease_fence_resource(b"lease_fence/").is_err());
+    assert!(lease_fence_resource(b"lease_fence/00").is_err());
 }
 
 #[test]

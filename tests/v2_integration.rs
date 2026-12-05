@@ -1885,6 +1885,71 @@ async fn fail_closed_headless_policy_and_backward_compatible_record_schema() {
     ));
 }
 
+#[test]
+fn agent_keys_decode_only_their_canonical_spelling() {
+    use membus_agent_registry::{agent_key, decode_agent_id};
+    for id in ["J", "agent-1", "node/x", "λ✓"] {
+        let key = agent_key(id).unwrap();
+        assert_eq!(decode_agent_id(&key).unwrap(), id);
+    }
+    // `agent/4A` would alias the live key `agent/4a` for agent "J".
+    for key in [
+        b"agent/4A".as_slice(),
+        b"agent/",
+        b"agent/00",
+        b"agent/4",
+        b"agent/zz",
+    ] {
+        assert!(
+            matches!(decode_agent_id(key), Err(RegistryError::Corrupt(_))),
+            "{key:?} must not decode"
+        );
+    }
+}
+
+#[test]
+fn stored_records_with_inconsistent_registrations_are_corrupt() {
+    use membus_agent_registry::AgentRecord;
+    let entry = |id: &str, state: &str| {
+        serde_json::json!({
+            "registration_id": id,
+            "kind": "host",
+            "state": state,
+            "process": { "pid": 123, "creation_filetime": 456 },
+            "tags": {}
+        })
+    };
+    let record = |state: &str, registrations: Vec<serde_json::Value>| -> AgentRecord {
+        serde_json::from_value(serde_json::json!({
+            "protocol": membus_agent_registry::PROTOCOL_VERSION,
+            "id": "agent-1",
+            "generation": 1,
+            "revision": 1,
+            "state": state,
+            "process": { "pid": 123, "creation_filetime": 456 },
+            "tags": {},
+            "registrations": registrations,
+            "last_event": "agent_up"
+        }))
+        .unwrap()
+    };
+    let corrupt = |rec: AgentRecord| matches!(rec.validate("agent-1"), Err(RegistryError::Corrupt(_)));
+
+    record("up", vec![entry("caller", "up")])
+        .validate("agent-1")
+        .expect("consistent record");
+    record("down", vec![entry("caller", "down"), entry("second", "down")])
+        .validate("agent-1")
+        .expect("distinct registrations");
+    // A duplicate ID hides the second contribution from unregister.
+    assert!(corrupt(record("up", vec![entry("caller", "down"), entry("caller", "up")])));
+    assert!(corrupt(record("up", vec![entry("", "up")])));
+    // The aggregate state must match what the registrations imply.
+    assert!(corrupt(record("up", vec![entry("caller", "down")])));
+    assert!(corrupt(record("down", vec![entry("caller", "up")])));
+    assert!(corrupt(record("pending", vec![entry("caller", "up")])));
+}
+
 #[tokio::test]
 async fn node_eligibility_vectors_match_registry_registration() {
     use membus_agent_registry::{canonicalize_harness, evaluate_headless_policy};

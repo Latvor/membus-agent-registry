@@ -1,6 +1,6 @@
 //! Typed domain models, validation rules, and secondary-index key encoders for `membus-agent-registry`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use membus::SignalKind;
 use serde::{Deserialize, Serialize};
@@ -404,7 +404,17 @@ impl AgentRecord {
                 "invalid registration entry count".to_owned(),
             ));
         }
+        let mut registration_ids = BTreeSet::new();
         for entry in &self.registrations {
+            // Writers address a contribution by its registration ID, so a duplicate would
+            // leave a second entry that unregister can never reach.
+            if validate_registration_id(&entry.registration_id).is_err()
+                || !registration_ids.insert(entry.registration_id.as_str())
+            {
+                return Err(RegistryError::Corrupt(
+                    "invalid or duplicate registration_id".to_owned(),
+                ));
+            }
             validate_compute_references(
                 entry.compute_continuation.as_ref(),
                 entry.caller_exit_custody.as_ref(),
@@ -412,6 +422,13 @@ impl AgentRecord {
             .map_err(|field| {
                 RegistryError::Corrupt(format!("invalid compute reference: {field}"))
             })?;
+        }
+        // The `by_state` index and every state listing trust the aggregate state.
+        if self.state != Self::compute_state(&self.registrations) {
+            return Err(RegistryError::Corrupt(format!(
+                "aggregate state '{}' disagrees with its registrations",
+                self.state.as_str()
+            )));
         }
         if self.headless_capable {
             if self.headless_policy_version != HEADLESS_POLICY_VERSION {
