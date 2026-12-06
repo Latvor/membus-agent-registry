@@ -5,7 +5,7 @@ edition = "2021"
 description = "Thin typed agent lifecycle registry and OS kernel process watcher over membus v2"
 
 [dependencies]
-membus = { git = "https://github.com/nestharus/membus", rev = "22a5f84398def12a7515fc201223ad129af3c847" }
+membus = { git = "https://github.com/nestharus/membus", rev = "da188004fc5079cfdf4a456c5725ed99f74c9325" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
