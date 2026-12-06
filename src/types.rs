@@ -320,7 +320,11 @@ pub struct RegistrationEntry {
 }
 
 /// Primary persisted agent lifecycle record stored at `agent/<hex_id>` in `CF_KV`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A record whose post-0.2.0 fields all hold their defaults serializes in the 0.2.0 wire
+/// edition, so readers that refuse unknown fields keep decoding it; any other record
+/// serializes every field it uses together with its headless policy fields.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRecord {
     pub protocol: String,
@@ -353,7 +357,115 @@ pub struct AgentRecord {
     pub headless_policy_version: u32,
 }
 
+/// Field-for-field serialized form of [`AgentRecord`]; only the headless policy pair is optional.
+#[derive(Serialize)]
+struct AgentRecordWire<'a> {
+    protocol: &'a str,
+    id: &'a str,
+    generation: u64,
+    revision: u64,
+    state: AgentState,
+    process: ProcessIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codec_id: Option<&'a str>,
+    tags: &'a BTreeMap<String, serde_json::Value>,
+    registrations: &'a [RegistrationEntry],
+    last_event: EventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    down_basis: Option<DownBasis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_resource: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logical_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonical_harness: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headless_capable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headless_policy_version: Option<u32>,
+}
+
+impl Serialize for AgentRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            protocol,
+            id,
+            generation,
+            revision,
+            state,
+            process,
+            socket,
+            codec_id,
+            tags,
+            registrations,
+            last_event,
+            down_basis,
+            lease_resource,
+            lease_generation,
+            logical_id,
+            canonical_harness,
+            headless_capable,
+            headless_policy_version,
+        } = self;
+        let full_edition = !self.holds_0_2_0_defaults();
+        AgentRecordWire {
+            protocol,
+            id,
+            generation: *generation,
+            revision: *revision,
+            state: *state,
+            process: *process,
+            socket: socket.as_deref(),
+            codec_id: codec_id.as_deref(),
+            tags,
+            registrations,
+            last_event: *last_event,
+            down_basis: *down_basis,
+            lease_resource: lease_resource.as_deref(),
+            lease_generation: *lease_generation,
+            logical_id: logical_id.as_deref(),
+            canonical_harness: canonical_harness.as_deref(),
+            headless_capable: full_edition.then_some(*headless_capable),
+            headless_policy_version: full_edition.then_some(*headless_policy_version),
+        }
+        .serialize(serializer)
+    }
+}
+
 impl AgentRecord {
+    /// Whether every field introduced after the 0.2.0 wire edition holds its default value:
+    /// no headless opt-in at the current policy version, no logical identity or harness,
+    /// no compute references and no lease-lapsed down basis.
+    fn holds_0_2_0_defaults(&self) -> bool {
+        let lapsed = Some(DownBasis::LeaseLapsed);
+        !self.headless_capable
+            && self.headless_policy_version == HEADLESS_POLICY_VERSION
+            && self.logical_id.is_none()
+            && self.canonical_harness.is_none()
+            && self.down_basis != lapsed
+            && self.registrations.iter().all(|entry| {
+                let RegistrationEntry {
+                    registration_id: _,
+                    kind: _,
+                    state: _,
+                    process: _,
+                    socket: _,
+                    codec_id: _,
+                    tags: _,
+                    down_basis,
+                    compute_continuation,
+                    caller_exit_custody,
+                } = entry;
+                *down_basis != lapsed
+                    && compute_continuation.is_none()
+                    && caller_exit_custody.is_none()
+            })
+    }
+
     /// Compute the aggregate lifecycle state from all contributions:
     /// any `Up` `Host` -> `Up`; else any `Up` `Launcher` -> `Pending`; else `Down`.
     pub fn compute_state(registrations: &[RegistrationEntry]) -> AgentState {

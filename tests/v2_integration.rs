@@ -44,6 +44,102 @@ const EXPLICIT_V2_FIELDS: &[u8] = concat!(
     r#""headless_capable":true,"headless_policy_version":1}"#
 )
 .as_bytes();
+/// What registry 0.2.0 writes for the `DEFAULT_V2_FIELDS` record.
+const EDITION_0_2_0_DEFAULT_FIELDS: &[u8] = concat!(
+    r#"{"protocol":"membus.agent-registry/2","id":"wire-fixture","generation":1,"revision":1,"#,
+    r#""state":"up","process":{"pid":42,"creation_filetime":123456},"tags":{},"registrations":["#,
+    r#"{"registration_id":"caller","kind":"host","state":"up","#,
+    r#""process":{"pid":42,"creation_filetime":123456},"tags":{}}],"last_event":"agent_up"}"#
+)
+.as_bytes();
+
+/// The registry 0.2.0 record schema (types only), frozen as deployed 0.2.0 readers decode it.
+mod edition_0_2_0 {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub struct ProcessIdentity {
+        pub pid: u32,
+        pub creation_filetime: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AgentState {
+        Up,
+        Pending,
+        Down,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RegistrationKind {
+        Host,
+        Launcher,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DownBasis {
+        CallerReported,
+        KernelWaitExactIdentity,
+        KernelCreationTimeMismatch,
+        KernelProcessAbsent,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum EventKind {
+        AgentUp,
+        LauncherPending,
+        RegistrationDown,
+        KernelDown,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RegistrationEntry {
+        pub registration_id: String,
+        pub kind: RegistrationKind,
+        pub state: AgentState,
+        pub process: ProcessIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub socket: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub codec_id: Option<String>,
+        #[serde(default)]
+        pub tags: BTreeMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub down_basis: Option<DownBasis>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AgentRecord {
+        pub protocol: String,
+        pub id: String,
+        pub generation: u64,
+        pub revision: u64,
+        pub state: AgentState,
+        pub process: ProcessIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub socket: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub codec_id: Option<String>,
+        #[serde(default)]
+        pub tags: BTreeMap<String, serde_json::Value>,
+        pub registrations: Vec<RegistrationEntry>,
+        pub last_event: EventKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub down_basis: Option<DownBasis>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub lease_resource: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub lease_generation: Option<u64>,
+    }
+}
 
 struct TestEnv {
     _dir: TempDir,
@@ -490,7 +586,7 @@ async fn registration_wire_editions_preserve_bytes_and_refuse_incompatible_recor
             .unwrap();
         let received = registry.get(id).await.unwrap().unwrap();
         let record: &membus_agent_registry::types::AgentRecord = &received.record;
-        assert_eq!(serde_json::to_vec(record).unwrap(), DEFAULT_V2_FIELDS);
+        assert_eq!(serde_json::to_vec(record).unwrap(), EDITION_0_2_0_DEFAULT_FIELDS);
         assert_eq!(
             registry
                 .register_host(RegisterRequest::new(id, identity))
@@ -542,6 +638,132 @@ async fn registration_wire_editions_preserve_bytes_and_refuse_incompatible_recor
         let after = client.get(namespace, &key).await.unwrap().unwrap();
         assert_eq!(after.meta.version, before.meta.version);
         assert_eq!(after.value, raw);
+    }
+}
+
+#[test]
+fn default_records_are_written_in_the_0_2_0_wire_edition() {
+    use membus_agent_registry::types::AgentRecord;
+
+    let default_record = serde_json::from_slice::<AgentRecord>(DEFAULT_V2_FIELDS).unwrap();
+    for input in [
+        OMITTED_V2_FIELDS,
+        DEFAULT_V2_FIELDS,
+        EDITION_0_2_0_DEFAULT_FIELDS,
+    ] {
+        let record = serde_json::from_slice::<AgentRecord>(input).unwrap();
+        assert_eq!(record, default_record);
+        assert!(!record.headless_capable);
+        assert_eq!(
+            record.headless_policy_version,
+            membus_agent_registry::types::HEADLESS_POLICY_VERSION
+        );
+        assert_eq!(
+            serde_json::to_vec(&record).unwrap(),
+            EDITION_0_2_0_DEFAULT_FIELDS
+        );
+    }
+
+    let deployed =
+        serde_json::from_slice::<edition_0_2_0::AgentRecord>(EDITION_0_2_0_DEFAULT_FIELDS).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&deployed).unwrap(),
+        EDITION_0_2_0_DEFAULT_FIELDS
+    );
+    let refused =
+        serde_json::from_slice::<edition_0_2_0::AgentRecord>(DEFAULT_V2_FIELDS).unwrap_err();
+    assert!(refused
+        .to_string()
+        .starts_with("unknown field `headless_capable`"));
+
+    for input in [OMITTED_V2_FIELDS, DEFAULT_V2_FIELDS, EXPLICIT_V2_FIELDS] {
+        let record = serde_json::from_slice::<AgentRecord>(input).unwrap();
+        let encoded = serde_json::to_vec(&record).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AgentRecord>(&encoded).unwrap(),
+            record
+        );
+    }
+    let explicit = serde_json::from_slice::<AgentRecord>(EXPLICIT_V2_FIELDS).unwrap();
+    assert_eq!(serde_json::to_vec(&explicit).unwrap(), EXPLICIT_V2_FIELDS);
+}
+
+#[test]
+fn records_using_post_0_2_0_fields_keep_their_headless_policy_fields() {
+    use membus_agent_registry::types::AgentRecord;
+
+    let base = serde_json::from_slice::<AgentRecord>(DEFAULT_V2_FIELDS).unwrap();
+    let continuation = ComputeContinuation {
+        job_key: "b".repeat(64),
+        request_digest: "a".repeat(64),
+        continuation: ComputeTaskRef {
+            graph_id: "compute-graph".into(),
+            node_id: "follow-up".into(),
+        },
+    };
+    let custody = CallerExitCustody {
+        job_key: "b".repeat(64),
+        namespace: "compute-custody".into(),
+        record_id: "original".into(),
+        generation: 2,
+    };
+    let with = |edit: &dyn Fn(&mut AgentRecord)| {
+        let mut record = base.clone();
+        edit(&mut record);
+        record
+    };
+    let default_suffix = r#","headless_capable":false,"headless_policy_version":1}"#;
+    let cases = [
+        (
+            "logical_id",
+            with(&|r| r.logical_id = Some("fixture-logical".into())),
+            default_suffix,
+        ),
+        (
+            "canonical_harness",
+            with(&|r| r.canonical_harness = Some("codex".into())),
+            default_suffix,
+        ),
+        (
+            "headless_capable",
+            with(&|r| r.headless_capable = true),
+            r#","headless_capable":true,"headless_policy_version":1}"#,
+        ),
+        (
+            "headless_policy_version",
+            with(&|r| r.headless_policy_version = 2),
+            r#","headless_capable":false,"headless_policy_version":2}"#,
+        ),
+        (
+            "record lease_lapsed",
+            with(&|r| r.down_basis = Some(DownBasis::LeaseLapsed)),
+            default_suffix,
+        ),
+        (
+            "registration lease_lapsed",
+            with(&|r| r.registrations[0].down_basis = Some(DownBasis::LeaseLapsed)),
+            default_suffix,
+        ),
+        (
+            "compute_continuation",
+            with(&|r| r.registrations[0].compute_continuation = Some(continuation.clone())),
+            default_suffix,
+        ),
+        (
+            "caller_exit_custody",
+            with(&|r| r.registrations[0].caller_exit_custody = Some(custody.clone())),
+            default_suffix,
+        ),
+    ];
+
+    for (name, record, suffix) in cases {
+        let encoded = serde_json::to_vec(&record).unwrap();
+        assert!(encoded.ends_with(suffix.as_bytes()), "{name}");
+        assert_eq!(
+            serde_json::from_slice::<AgentRecord>(&encoded).unwrap(),
+            record,
+            "{name}"
+        );
     }
 }
 
