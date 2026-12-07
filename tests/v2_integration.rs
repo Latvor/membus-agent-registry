@@ -2682,3 +2682,392 @@ async fn oversized_tag_values_fail_closed_and_max_indexed_values_appear_in_by_ta
         vec!["tag-exact-512"]
     );
 }
+
+#[tokio::test]
+async fn acquire_lease_refuses_and_releases_when_persisted_fence_exceeds_generation() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let resource = "session/restored-fence";
+    let fence_key = membus_agent_registry::lease_fence_key(resource).unwrap();
+
+    // Seed CF_KV lease fence at generation 1000 (simulating delta-replayed KV ahead of CF_LEASE).
+    reg.client()
+        .put(
+            reg.namespace(),
+            &fence_key,
+            &1000u64.to_be_bytes(),
+            membus::Ack::Flush,
+        )
+        .await
+        .unwrap();
+
+    let err = reg
+        .acquire_lease(resource, "holder-1", 30_000)
+        .await
+        .expect_err("acquire_lease must refuse when persisted fence > new generation");
+    assert!(matches!(err, RegistryError::Conflict(_)));
+    assert!(
+        reg.inspect_lease(resource).await.unwrap().is_none(),
+        "refused grant must be released immediately instead of blocking others until TTL"
+    );
+
+    // Equal persisted fence (idempotent re-advance for same generation) remains allowed.
+    let res_eq = "session/equal-fence";
+    let eq_key = membus_agent_registry::lease_fence_key(res_eq).unwrap();
+    reg.client()
+        .put(
+            reg.namespace(),
+            &eq_key,
+            &1u64.to_be_bytes(),
+            membus::Ack::Flush,
+        )
+        .await
+        .unwrap();
+    let grant = reg
+        .acquire_lease(res_eq, "holder-eq", 30_000)
+        .await
+        .expect("persisted == generation must succeed idempotently");
+    assert_eq!(grant.generation, 1);
+    reg.register_host_fenced(
+        RegisterRequest::new("agent-eq", ProcessIdentity::new(6201, 4001)),
+        &grant,
+    )
+    .await
+    .expect("grant at equal fence must be accepted by prepare_lease_fence");
+    reg.release_lease(&grant).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_oversized_tag_rows_fail_closed_on_load_and_index_build() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+
+    // Seed a valid record, then overwrite its raw KV value with a legacy pre-bound 600-byte tag.
+    let req = RegisterRequest::new("legacy-tag-agent", ProcessIdentity::new(6301, 4101));
+    let mut legacy = reg.register_host(req).await.unwrap().record;
+    legacy.tags.insert(
+        "oversized".to_owned(),
+        json!("x".repeat(membus_agent_registry::types::MAX_TAG_VAL_BYTES + 88)),
+    );
+
+    // build_index_mutations must refuse rather than silently skipping the oversized tag.
+    assert!(matches!(
+        membus_agent_registry::build_index_mutations(&legacy),
+        Err(RegistryError::Capacity(_))
+    ));
+    assert!(matches!(
+        legacy.validate("legacy-tag-agent"),
+        Err(RegistryError::Corrupt(_))
+    ));
+
+    // Overwrite storage directly (simulating a pre-315e698f writer): load fails closed as Corrupt.
+    let key = membus_agent_registry::agent_key("legacy-tag-agent").unwrap();
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    reg.client()
+        .put(reg.namespace(), &key, &bytes, membus::Ack::Flush)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reg.get("legacy-tag-agent").await,
+        Err(RegistryError::Corrupt(_))
+    ));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn watcher_dead_letters_permanent_errors_and_bounded_shutdown_returns_residue() {
+    // 1. Under ProcessWatcher::spawn (no reconnect), a closed client dead-letters exits so
+    //    shutdown returns promptly instead of hanging forever.
+    {
+        let env = TestEnv::start().await;
+        let watcher = ProcessWatcher::spawn(env.registry.clone(), WatcherConfig::default()).unwrap();
+        let id = "watcher-closed-spawn";
+        let mut child = spawn_exit_test_child();
+        let identity = inspect_live_pid(child.id()).unwrap();
+        env.registry
+            .register_host(RegisterRequest::new(id, identity))
+            .await
+            .unwrap();
+        watcher.watch(id, identity).unwrap();
+
+        let TestEnv {
+            _dir,
+            storage,
+            _server_handle: server,
+            registry,
+        } = env;
+        server.shutdown_with_timeout(Duration::from_secs(5)).await.unwrap();
+        let _ = registry.client().ping().await;
+        drop(registry);
+        drop(storage);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        timeout(Duration::from_secs(3), async {
+            while watcher.stats().dead_lettered_downs == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closed non-reconnecting watcher must dead-letter permanent Closed error");
+        assert!(watcher.stats().dead_lettered_downs >= 1);
+        timeout(Duration::from_secs(3), watcher.shutdown())
+            .await
+            .expect("shutdown must return promptly after dead-lettering");
+    }
+
+    // 2. Corrupt stored record is dead-lettered even under spawn_with_reconnect.
+    {
+        let env = TestEnv::start().await;
+        let endpoint = env._server_handle.endpoint().clone();
+        let watcher = ProcessWatcher::spawn_with_reconnect(
+            env.registry.clone(),
+            WatcherConfig::default(),
+            move || {
+                let ep = endpoint.clone();
+                async move { Client::connect(&ep).await }
+            },
+        )
+        .unwrap();
+        let id = "watcher-corrupt-record";
+        let key = membus_agent_registry::agent_key(id).unwrap();
+        env.registry
+            .client()
+            .put(
+                env.registry.namespace(),
+                &key,
+                b"{not-valid-json",
+                membus::Ack::Flush,
+            )
+            .await
+            .unwrap();
+        let me = current_process_identity().unwrap();
+        let stale = ProcessIdentity::new(me.pid, me.creation_filetime.saturating_add(77));
+        watcher.watch(id, stale).unwrap();
+
+        timeout(Duration::from_secs(3), async {
+            while watcher.stats().dead_lettered_downs == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("corrupt record must dead-letter permanently");
+        assert_eq!(watcher.stats().dead_lettered_downs, 1);
+        timeout(Duration::from_secs(3), watcher.shutdown())
+            .await
+            .expect("shutdown must not hang on Corrupt record");
+    }
+
+    // 3. shutdown_with_timeout returns undrained PendingExitNotice residue instead of silently
+    //    dropping notices during an unresolved transient outage.
+    {
+        let env = TestEnv::start().await;
+        let watcher = ProcessWatcher::spawn_with_reconnect(
+            env.registry.clone(),
+            WatcherConfig::default(),
+            || async { Err(membus::MembusError::Closed) },
+        )
+        .unwrap();
+        let id = "watcher-bounded-residue";
+        let mut child = spawn_exit_test_child();
+        let identity = inspect_live_pid(child.id()).unwrap();
+        env.registry
+            .register_host(RegisterRequest::new(id, identity))
+            .await
+            .unwrap();
+        watcher.watch(id, identity).unwrap();
+
+        let TestEnv {
+            _dir,
+            storage,
+            _server_handle: server,
+            registry,
+        } = env;
+        server.shutdown_with_timeout(Duration::from_secs(5)).await.unwrap();
+        let _ = registry.client().ping().await;
+        drop(registry);
+        drop(storage);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        timeout(Duration::from_secs(3), async {
+            while watcher.stats().wait_errors == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher should observe exit during outage");
+
+        let residue = timeout(
+            Duration::from_secs(3),
+            watcher.shutdown_with_timeout(Duration::from_millis(120)),
+        )
+        .await
+        .expect("bounded shutdown must return promptly");
+        assert_eq!(
+            residue,
+            vec![membus_agent_registry::PendingExitNotice {
+                agent_id: id.to_owned(),
+                identity,
+                basis: DownBasis::KernelWaitExactIdentity,
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn cli_authenticates_via_env_var_and_refuses_argv_token() {
+    let credential_source = TempDir::new().unwrap();
+    let credential = credential_source
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let env = TestEnv::start_with_auth(Some(AuthConfig::enforced(vec![TokenBinding {
+        token: credential.clone(),
+        principal: Principal {
+            id: "cli-reader".into(),
+            grants: vec![AclGrant {
+                namespace_pattern: "*".into(),
+                key_prefix: Vec::new(),
+                permissions: vec![Permission::Read],
+            }],
+        },
+    }])))
+    .await;
+    let membus::Endpoint::Tcp(addr) = env._server_handle.endpoint() else {
+        panic!("expected TCP endpoint");
+    };
+    let endpoint = format!("tcp://localhost:{}", addr.port());
+
+    let run_cli = |args: Vec<String>, env_pair: Option<(String, String)>| async move {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_membus-agent-registry"));
+            cmd.args(&args).env_remove("MEMBUS_TOKEN");
+            if let Some((k, v)) = env_pair {
+                cmd.env(k, v);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.output().expect("run cli")
+        })
+        .await
+        .expect("join cli")
+    };
+
+    // Unauthenticated call fails against auth-enforced server.
+    let denied = run_cli(
+        vec!["--endpoint".into(), endpoint.clone(), "counts".into()],
+        None,
+    )
+    .await;
+    assert!(!denied.status.success());
+
+    // Passing --token on argv is refused at argument parsing (exit 2).
+    let argv_tok = run_cli(
+        vec![
+            "--endpoint".into(),
+            endpoint.clone(),
+            "--token".into(),
+            credential.clone(),
+            "counts".into(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(argv_tok.status.code(), Some(2));
+
+    // Default MEMBUS_TOKEN env var authenticates cleanly over localhost hostname.
+    let ok_default = run_cli(
+        vec!["--endpoint".into(), endpoint.clone(), "counts".into()],
+        Some(("MEMBUS_TOKEN".into(), credential.clone())),
+    )
+    .await;
+    assert!(
+        ok_default.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_default.stderr)
+    );
+    let counts: serde_json::Value = serde_json::from_slice(&ok_default.stdout).unwrap();
+    assert_eq!(counts["total"], 0);
+
+    // Explicit --token-env authenticates cleanly too.
+    let ok_custom = run_cli(
+        vec![
+            "--endpoint".into(),
+            endpoint,
+            "--token-env".into(),
+            "CUSTOM_AREG_TEST_TOKEN".into(),
+            "counts".into(),
+        ],
+        Some(("CUSTOM_AREG_TEST_TOKEN".into(), credential)),
+    )
+    .await;
+    assert!(
+        ok_custom.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_custom.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cli_connects_over_session_local_named_pipe() {
+    use std::os::windows::process::CommandExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open rocksdb"),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let server = MembusServer::new(
+        storage as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    );
+    let pipe_name = format!(r"\\.\pipe\LOCAL\membus-areg-cli-test-{}", std::process::id());
+    let handle = server
+        .bind_named_pipe(&pipe_name)
+        .await
+        .expect("bind session-local named pipe");
+
+    let pipe_arg = pipe_name.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_membus-agent-registry"))
+            .args(["--pipe", &pipe_arg, "counts"])
+            .env_remove("MEMBUS_TOKEN")
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("run cli over session-local pipe")
+    })
+    .await
+    .expect("join cli");
+    assert!(
+        out.status.success(),
+        "cli failed over session-local pipe: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let counts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(counts["total"], 0);
+
+    handle
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+}

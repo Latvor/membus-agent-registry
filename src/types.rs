@@ -30,8 +30,12 @@ pub use locality::{
     encode_locality_prefix, encode_locality_sort_key, locality_key, validate_locality_id,
     AgentLocality, BridgeEdgeRef, BridgeHop, BridgeHopClaim, BridgeWitnessGraph, LocalitySummary,
     VersionedLocality, WitnessedEdge, ZoneCellPosting, IDX_LOCALITY_BY_HOME, IDX_ZONE_BY_CELL,
-    IDX_ZONE_BY_HOME, LOCALITY_KEY_PREFIX, LOCALITY_PROTOCOL_VERSION, MAX_HOP_TEXT_BYTES,
-    MAX_LOCALITY_ID_BYTES, MAX_RECENT_BRIDGE_HOPS,
+    IDX_ZONE_BY_HOME, LOCALITY_HOME_BATCH_PREFIX, LOCALITY_HOP_RECEIPT_PREFIX, LOCALITY_KEY_PREFIX,
+    LOCALITY_PROTOCOL_VERSION, MAX_HOP_TEXT_BYTES, MAX_LOCALITY_ID_BYTES, MAX_RECENT_BRIDGE_HOPS,
+};
+pub(crate) use locality::{
+    locality_home_batch_key, locality_home_batch_prefix, locality_hop_receipt_key,
+    locality_hop_receipt_prefix, BridgeHopReceipt, HomeReadBatchReceipt,
 };
 pub use locality_paging::{
     CollisionAdvisory, CollisionAdvisoryPage, CollisionScope, LocalityPage, LocalityScope,
@@ -547,6 +551,10 @@ impl AgentRecord {
                 self.state.as_str()
             )));
         }
+        // Every merged tag must fit within the `by_tag` indexed bounds so pages never claim
+        // complete coverage while silently omitting an unindexed legacy row.
+        validate_tags(&self.tags)
+            .map_err(|e| RegistryError::Corrupt(format!("invalid agent tags: {e}")))?;
         if self.headless_capable {
             if self.headless_policy_version != HEADLESS_POLICY_VERSION {
                 return Err(RegistryError::Corrupt(format!(

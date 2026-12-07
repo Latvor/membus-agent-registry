@@ -111,7 +111,7 @@ impl CollisionScope {
 }
 
 /// One page of locality records with explicit scoped coverage.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LocalityPage {
     pub scope: String,
     pub items: Vec<VersionedLocality>,

@@ -27,7 +27,11 @@ pub struct RosterPolicy {
     pub heartbeat_ttl_ms: u64,
     /// Heartbeat lag above which a live session counts as idle instead of active.
     pub idle_after_ms: u64,
-    /// Observation instant in Unix milliseconds on the Membus server clock domain.
+    /// Observation instant in Unix milliseconds (local host wall clock via [`now_unix_ms`]).
+    ///
+    /// Active/idle classification and reported heartbeat lag percentiles compare this local
+    /// observation instant against server-issued `LeaseInfo.expires_at_ms`; stale detection
+    /// and eviction remain server-decided via live lease inspection.
     pub now_unix_ms: u64,
 }
 
@@ -62,7 +66,10 @@ impl RosterPolicy {
     }
 }
 
-/// Current Unix time in milliseconds (the clock domain Membus uses for lease expiry).
+/// Current local host Unix time in milliseconds (`SystemTime::now`).
+///
+/// Membus v2 lease deadlines are boot-wall-anchored on the server, so lag percentiles assume
+/// bounded clock skew between the observer host and the Membus resident.
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -15,7 +15,7 @@ Locality commands:
                                          (Zone-of-Influence overlap >= BP basis points)
   bind-home <id> <home_neighborhood_id> [--now-ms MS]
   set-zone <id> --zone-json JSON | --clear [--now-ms MS]
-  home-reads <id> <count> [--now-ms MS]
+  home-reads <id> <count> [--batch-id ID] [--now-ms MS]
   record-hop <id> --graph-namespace NS --graph-index IDX --membership-predicate P --hop-json JSON
 ";
 
@@ -142,8 +142,14 @@ async fn write(
                 unreachable!()
             };
             let count = count.parse().map_err(|_| "invalid read count")?;
-            let flags = parse_flags(&tail[2..], &["--now-ms"])?;
-            reg.record_home_reads(id, count, now_ms(&flags)?).await
+            let flags = parse_flags(&tail[2..], &["--batch-id", "--now-ms"])?;
+            let now = now_ms(&flags)?;
+            if let Some(batch_id) = flags.value("--batch-id") {
+                reg.record_home_reads_idempotent(id, batch_id, count, now)
+                    .await
+            } else {
+                reg.record_home_reads(id, count, now).await
+            }
         }
         "record-hop" => {
             let [id] = positional(tail, 1, "record-hop <id> [witness options]")? else {

@@ -117,11 +117,39 @@ impl AgentRegistryV2 {
         } else {
             self.ack
         };
+        self.commit_record_inner(key, expected_version, record, fence, Vec::new(), ack)
+            .await
+    }
+
+    /// Commit an `agent/<hex_id>` record through the single registry committer with caller-supplied
+    /// auxiliary version guards and explicit acknowledgement durability.
+    pub(crate) async fn commit_record_guarded(
+        &self,
+        key: &[u8],
+        expected_version: ExpectedVersion,
+        record: AgentRecord,
+        extra_guards: Vec<VersionGuard>,
+        ack: Ack,
+    ) -> Result<VersionedAgent, RegistryError> {
+        self.commit_record_inner(key, expected_version, record, None, extra_guards, ack)
+            .await
+    }
+
+    async fn commit_record_inner(
+        &self,
+        key: &[u8],
+        expected_version: ExpectedVersion,
+        record: AgentRecord,
+        fence: Option<LeaseFenceGuard>,
+        extra_guards: Vec<VersionGuard>,
+        ack: Ack,
+    ) -> Result<VersionedAgent, RegistryError> {
+        record.validate(&record.id)?;
         let encoded = serde_json::to_vec(&record)
             .map_err(|e| RegistryError::Corrupt(format!("agent record encode: {e}")))?;
         let indexes = build_index_mutations(&record)?;
 
-        let mut guards = Vec::with_capacity(2);
+        let mut guards = Vec::with_capacity(1 + extra_guards.len() + usize::from(fence.is_some()));
         let mut mutations = Vec::with_capacity(2);
         let mut lease_guards = Vec::with_capacity(1);
 
@@ -145,6 +173,7 @@ impl AgentRegistryV2 {
             });
         }
 
+        guards.extend(extra_guards);
         guards.push(VersionGuard {
             namespace: self.namespace.clone(),
             key: key.to_vec(),

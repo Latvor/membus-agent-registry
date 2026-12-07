@@ -346,16 +346,20 @@ mod imp {
         }
 
         let mut saw_wake = false;
+        let mut exited_idx = None;
         for ev in &ready[..(n as usize)] {
             if ev.u64 == u64::MAX {
                 wake.drain();
                 saw_wake = true;
-            } else {
-                return Ok(WaitResult::ProcessExited(ev.u64 as usize));
+            } else if exited_idx.is_none() {
+                exited_idx = Some(ev.u64 as usize);
             }
         }
         if saw_wake {
             return Ok(WaitResult::Woken);
+        }
+        if let Some(idx) = exited_idx {
+            return Ok(WaitResult::ProcessExited(idx));
         }
         Err(io::Error::other("epoll_wait returned zero events"))
     }

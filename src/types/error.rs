@@ -87,4 +87,34 @@ impl RegistryError {
             other => Self::Membus(other),
         }
     }
+
+    /// Whether retrying the exact same operation cannot succeed without a caller or data change.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::InvalidArgument(_)
+            | Self::NotFound(_)
+            | Self::ProcessUnknown(_)
+            | Self::Corrupt(_)
+            | Self::Unwitnessed(_) => true,
+            Self::Conflict(_)
+            | Self::Capacity(_)
+            | Self::Gap { .. }
+            | Self::LeaseHeld { .. }
+            | Self::LeaseFenceCleanup { .. } => false,
+            Self::Membus(err) => matches!(
+                err,
+                MembusError::InvalidArgument(_)
+                    | MembusError::Unauthorized(_)
+                    | MembusError::Corruption(_)
+                    | MembusError::Protocol(_)
+                    | MembusError::FrameTooLarge { .. }
+                    | MembusError::SizeBudgetTooSmall { .. }
+            ),
+        }
+    }
+
+    /// Whether retrying the operation may succeed after transient contention or transport recovery.
+    pub fn is_retryable(&self) -> bool {
+        !self.is_permanent()
+    }
 }

@@ -600,3 +600,171 @@ async fn collision_cursors_are_bound_to_threshold_scope_and_namespace() {
         .all(|a| a.subject_agent_id != busiest && a.partner_agent_id != busiest));
     assert_eq!(after.covered_count, 59);
 }
+
+#[tokio::test]
+async fn moving_home_neighborhood_resets_foreign_telemetry_and_postings() {
+    let env = TestEnv::start().await;
+    two_neighborhoods(&env).await;
+    let reg = &env.registry;
+    register(reg, 1).await;
+
+    reg.bind_home_neighborhood(&agent(1), "west", NOW)
+        .await
+        .unwrap();
+    reg.record_home_reads(&agent(1), 3, NOW + 1).await.unwrap();
+    reg.record_bridge_hop(&agent(1), &graph(), claim("hop-west", "east", "w-1", "e-1"))
+        .await
+        .unwrap();
+    let zone = ZoneOfInfluence::new("west-zone").with_cell("cell-w", 4);
+    let before_move = reg
+        .set_zone_of_influence(&agent(1), Some(zone), NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(before_move.locality.home_reads, 3);
+    assert_eq!(before_move.locality.cross_island_reads, 1);
+    assert_eq!(before_move.locality.bridge_hops.len(), 1);
+    assert!(before_move.locality.zone_of_influence.is_some());
+
+    // Move home from west -> east: telemetry resets so east never reports west-era reads or hops.
+    let moved = reg
+        .bind_home_neighborhood(&agent(1), "east", NOW + 10)
+        .await
+        .unwrap();
+    assert_eq!(moved.locality.home_neighborhood_id, "east");
+    assert_eq!(moved.locality.home_reads, 0);
+    assert_eq!(moved.locality.cross_island_reads, 0);
+    assert_eq!(moved.locality.locality_ratio, None);
+    assert!(moved.locality.bridge_hops.is_empty());
+    assert!(moved.locality.zone_of_influence.is_none());
+    assert!(moved.locality.revision > before_move.locality.revision);
+    assert_eq!(moved.locality.updated_at_ms, NOW + 10);
+
+    let west_page = reg
+        .collect_localities(&LocalityScope::Home("west".to_owned()))
+        .await
+        .unwrap();
+    assert!(west_page.items.is_empty());
+
+    let east_page = reg
+        .collect_localities(&LocalityScope::Home("east".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(east_page.items.len(), 1);
+    let summary = east_page.items[0].locality.summary();
+    assert_eq!(summary.home_neighborhood_id, "east");
+    assert_eq!(summary.locality_ratio, None);
+    assert_eq!(summary.recent_bridge_hops, 0);
+    assert_eq!(summary.last_bridge_edge_id, None);
+    assert_eq!(summary.zone_of_influence_id, None);
+}
+
+#[tokio::test]
+async fn hop_grant_expiry_is_enforced_and_updated_at_ms_is_monotone() {
+    let env = TestEnv::start().await;
+    two_neighborhoods(&env).await;
+    let reg = &env.registry;
+    register(reg, 1).await;
+    reg.bind_home_neighborhood(&agent(1), "west", NOW)
+        .await
+        .unwrap();
+
+    // Expired grant (expires_at_ms <= observed_at_ms) is refused and writes nothing.
+    for exp in [NOW - 1, NOW] {
+        let mut expired = claim("hop-expired", "east", "w-1", "e-1");
+        expired.expires_at_ms = Some(exp);
+        let err = reg
+            .record_bridge_hop(&agent(1), &graph(), expired)
+            .await
+            .expect_err("expired hop claim must be refused");
+        assert!(matches!(err, RegistryError::InvalidArgument(_)));
+    }
+    let untouched = reg.locality(&agent(1)).await.unwrap().unwrap();
+    assert_eq!(untouched.locality.cross_island_reads, 0);
+    assert!(untouched.locality.bridge_hops.is_empty());
+
+    // Unexpired grant succeeds.
+    let mut valid = claim("hop-valid", "east", "w-1", "e-1");
+    valid.expires_at_ms = Some(NOW + 1);
+    let first = reg
+        .record_bridge_hop(&agent(1), &graph(), valid)
+        .await
+        .unwrap();
+    assert_eq!(first.locality.updated_at_ms, NOW);
+
+    // Late claim with an older observed_at_ms does not move updated_at_ms backwards.
+    let mut late = claim("hop-late", "east", "w-1", "e-1");
+    late.observed_at_ms = NOW - 50;
+    late.expires_at_ms = Some(NOW - 10);
+    let second = reg
+        .record_bridge_hop(&agent(1), &graph(), late)
+        .await
+        .unwrap();
+    assert_eq!(second.locality.updated_at_ms, NOW);
+    assert_eq!(second.locality.cross_island_reads, 2);
+}
+
+#[tokio::test]
+async fn locality_counters_are_replay_stable_for_home_batches_and_aged_out_hops() {
+    let env = TestEnv::start().await;
+    two_neighborhoods(&env).await;
+    let reg = &env.registry;
+    register(reg, 1).await;
+    reg.bind_home_neighborhood(&agent(1), "west", NOW)
+        .await
+        .unwrap();
+
+    // 1. Idempotent home-read batches deduplicate retries and reject conflicting reuse.
+    let first_batch = reg
+        .record_home_reads_idempotent(&agent(1), "batch-1", 5, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(first_batch.locality.home_reads, 5);
+    let replay_batch = reg
+        .record_home_reads_idempotent(&agent(1), "batch-1", 5, NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(replay_batch.kv_version, first_batch.kv_version);
+    assert_eq!(replay_batch.locality.home_reads, 5);
+    let conflict_batch = reg
+        .record_home_reads_idempotent(&agent(1), "batch-1", 6, NOW + 3)
+        .await;
+    assert!(matches!(conflict_batch, Err(RegistryError::Conflict(_))));
+
+    // 2. Bridge hop replay stays idempotent and conflict-checked after aging out of the 32-hop ring.
+    let hop0 = claim("hop-0", "east", "w-1", "e-1");
+    reg.record_bridge_hop(&agent(1), &graph(), hop0.clone())
+        .await
+        .unwrap();
+    let total_extra = membus_agent_registry::MAX_RECENT_BRIDGE_HOPS + 4;
+    for i in 1..=total_extra {
+        let c = claim(&format!("hop-{i}"), "east", "w-1", "e-1");
+        reg.record_bridge_hop(&agent(1), &graph(), c).await.unwrap();
+    }
+    let after_ring = reg.locality(&agent(1)).await.unwrap().unwrap();
+    assert!(
+        !after_ring
+            .locality
+            .bridge_hops
+            .iter()
+            .any(|h| h.hop_id == "hop-0"),
+        "hop-0 must have aged out of the recent ring"
+    );
+    let expected_cross = (total_extra + 1) as u64;
+    assert_eq!(after_ring.locality.cross_island_reads, expected_cross);
+
+    // Replaying identical aged-out hop-0 returns unchanged without incrementing cross_island_reads.
+    let replayed = reg
+        .record_bridge_hop(&agent(1), &graph(), hop0.clone())
+        .await
+        .unwrap();
+    assert_eq!(replayed.kv_version, after_ring.kv_version);
+    assert_eq!(replayed.locality.cross_island_reads, expected_cross);
+
+    // Reusing aged-out hop-0 with different content is refused with Conflict.
+    let mut altered = hop0;
+    altered.used_tokens += 1;
+    assert!(matches!(
+        reg.record_bridge_hop(&agent(1), &graph(), altered).await,
+        Err(RegistryError::Conflict(_))
+    ));
+}

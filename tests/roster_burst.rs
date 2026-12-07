@@ -552,6 +552,76 @@ async fn re_registered_agent_is_not_stale_and_skips_eviction() {
     registry.release_lease(&second).await.unwrap();
 }
 
+#[tokio::test]
+async fn evict_stale_skips_same_holder_mid_reregistration_but_evicts_intruder_superseded() {
+    let server = start_server().await;
+    let registry = AgentRegistryV2::new(server.client.clone(), "roster-mid-rereg");
+
+    // 1. Agent A lapses gen 1, acquires gen 2 as holder "a", and has NOT yet re-registered.
+    let id_a = "agent-mid-rereg";
+    let res_a = format!("session/{id_a}");
+    let a_gen1 = registry
+        .acquire_lease(&res_a, id_a, CRASH_TTL_MS)
+        .await
+        .unwrap();
+    registry
+        .register_host_fenced(RegisterRequest::new(id_a, process(1)), &a_gen1)
+        .await
+        .unwrap();
+
+    // 2. Agent B lapses gen 1, and a DIFFERENT holder ("intruder") acquires gen 2 without registering.
+    let id_b = "agent-superseded-by-intruder";
+    let res_b = format!("session/{id_b}");
+    let b_gen1 = registry
+        .acquire_lease(&res_b, id_b, CRASH_TTL_MS)
+        .await
+        .unwrap();
+    registry
+        .register_host_fenced(RegisterRequest::new(id_b, process(2)), &b_gen1)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(CRASH_TTL_MS * 3)).await;
+
+    let a_gen2 = registry
+        .acquire_lease(&res_a, id_a, SESSION_TTL_MS)
+        .await
+        .unwrap();
+    assert!(a_gen2.generation > a_gen1.generation);
+    let b_intruder_gen2 = registry
+        .acquire_lease(&res_b, "intruder", SESSION_TTL_MS)
+        .await
+        .unwrap();
+    assert!(b_intruder_gen2.generation > b_gen1.generation);
+
+    // Run evict_stale BEFORE Agent A calls register_host_fenced:
+    // Agent A must be skipped (remains Up); Agent B (held by intruder) must be evicted (Down).
+    let eviction = registry.evict_stale(policy()).await.unwrap();
+    assert_eq!(eviction.evicted, vec![id_b.to_owned()]);
+    assert_eq!(eviction.skipped_changed, vec![id_a.to_owned()]);
+
+    let rec_a = registry.get(id_a).await.unwrap().unwrap().record;
+    assert_eq!(rec_a.state, AgentState::Up);
+    assert_eq!(rec_a.down_basis, None);
+
+    let rec_b = registry.get(id_b).await.unwrap().unwrap().record;
+    assert_eq!(rec_b.state, AgentState::Down);
+    assert_eq!(rec_b.down_basis, Some(DownBasis::LeaseLapsed));
+
+    // Once Agent A finishes re-registration, it stays healthy and active.
+    registry
+        .register_host_fenced(RegisterRequest::new(id_a, process(1)), &a_gen2)
+        .await
+        .unwrap();
+    let after = registry.evict_stale(policy()).await.unwrap();
+    assert!(after.evicted.is_empty());
+    assert!(after.skipped_changed.is_empty());
+    assert_eq!(after.health.active, 1);
+
+    registry.release_lease(&a_gen2).await.unwrap();
+    registry.release_lease(&b_intruder_gen2).await.unwrap();
+}
+
 #[test]
 fn lease_fence_keys_round_trip_resources() {
     for resource in ["session/a", "role/coordinator", "node/host-1", "λ/✓"] {

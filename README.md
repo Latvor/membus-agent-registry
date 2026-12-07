@@ -70,24 +70,32 @@ be up or pending in that generation) and the locality record's version.
 - **Home neighborhood** (`bind_home_neighborhood`): the neighborhood the agent's
   context is anchored in. Neighborhood, cell, node and predicate identifiers
   belong to the caller's graph. The registry neither names nor assumes them.
-- **Read locality** (`record_home_reads`, `locality_ratio`):
-  `home_reads / (home_reads + cross_island_reads)`. When no read has been recorded
-  the ratio is `None`, meaning unavailable. Cross-neighborhood reads are counted
+  Telemetry is home-relative: moving an agent to a different home neighborhood
+  starts fresh read counts, recent bridge hops, and active zone while advancing
+  `revision` monotonically.
+- **Read locality** (`record_home_reads`, `record_home_reads_idempotent`,
+  `locality_ratio`): `home_reads / (home_reads + cross_island_reads)`. When no
+  read has been recorded the ratio is `None`, meaning unavailable.
+  `record_home_reads_idempotent` takes a `batch_id` replay key for exactly-once
+  accounting across caller retries; `record_home_reads` is at-least-once on
+  retry after an ambiguous commit outcome. Cross-neighborhood reads are counted
   only through witnessed bridge hops.
 - **Witnessed bridge hops** (`record_bridge_hop`): a `BridgeHopClaim` names a
   directed edge `source -[predicate]-> destination` and a target neighborhood.
   At one pinned snapshot, the registry reads three facts from a caller-named
   Membus graph index (`BridgeWitnessGraph`): the edge itself,
   `source -[membership]-> home` and `destination -[membership]-> target`. The
-  two neighborhoods must differ. If any of these facts is missing, the claim
-  fails with `RegistryError::Unwitnessed` and nothing is written. An accepted
-  hop stores a `WitnessedEdge`, which only the crate can construct. It carries a
-  stable `edge_id` (`bx1-<16 hex>` over graph, index and edge) and the witness
-  snapshot sequence. On load, an `edge_id` that does not match its edge is
-  rejected as corrupt. The record keeps the 32 most recent hops. While a hop is
-  among them, replaying its identical `hop_id` is idempotent and reusing the
-  `hop_id` for different content is a conflict. Callers must not reuse a
-  `hop_id` once the hop has aged out.
+  two neighborhoods must differ, and if `expires_at_ms` is present it must be
+  strictly greater than `observed_at_ms`. If any of these facts is missing, the
+  claim fails with `RegistryError::Unwitnessed` and nothing is written. An
+  accepted hop stores a `WitnessedEdge`, which external crates can neither
+  construct nor deserialize; persisted `locality/<hex>` provenance relies on
+  `AgentRegistryV2` as the trusted namespace writer, with load-time structural
+  and `edge_id` (`bx1-<16 hex>`) verification. `updated_at_ms` advances
+  monotonically across claims. The record keeps the 32 most recent hops while
+  window-independent replay receipts make identical `hop_id` retries idempotent
+  (and conflicting `hop_id` reuse a conflict) even after a hop ages out of the
+  32-hop ring.
 - **Zone of Influence** (`set_zone_of_influence`): a bounded weighted field of at
   most 64 cells, with an optional expiry. It is indexed per cell in
   `zone_by_cell`, and each posting carries its zone's total weight.

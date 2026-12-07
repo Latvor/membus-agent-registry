@@ -67,6 +67,6 @@ pub use types::{
     NODE_LEASE_RESOURCE_PREFIX, PROTOCOL_VERSION,
 };
 pub use watcher::{
-    ProcessWatcher, WatcherConfig, WatcherStats, DEFAULT_MAX_AGENTS_PER_PROCESS,
+    PendingExitNotice, ProcessWatcher, WatcherConfig, WatcherStats, DEFAULT_MAX_AGENTS_PER_PROCESS,
     DEFAULT_MAX_WATCHED_PROCESSES,
 };

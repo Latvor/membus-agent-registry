@@ -545,7 +545,12 @@ impl AgentRegistryV2 {
                     let mut arr = [0u8; 8];
                     arr.copy_from_slice(&rec.value);
                     let persisted = u64::from_be_bytes(arr);
-                    if persisted >= generation {
+                    if persisted > generation {
+                        return Err(RegistryError::Conflict(format!(
+                            "stale lease generation {generation} < persisted fence {persisted}"
+                        )));
+                    }
+                    if persisted == generation {
                         return Ok(());
                     }
                     ExpectedVersion::Version(rec.meta.version)

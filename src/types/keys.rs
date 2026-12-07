@@ -218,16 +218,26 @@ pub fn build_index_mutations(record: &AgentRecord) -> Result<IndexMutations, Reg
         });
     }
 
-    // 3. `by_tag`: one entry per merged tag key/value (bounded by MAX_TAG_INDEX_ENTRIES).
-    for (k, v) in record.tags.iter().take(MAX_TAG_INDEX_ENTRIES) {
+    // 3. `by_tag`: every merged tag must fit within the indexed bounds (fail closed, never skip).
+    if record.tags.len() > MAX_TAG_INDEX_ENTRIES {
+        return Err(RegistryError::Capacity(format!(
+            "tag entry count {} exceeds {MAX_TAG_INDEX_ENTRIES}",
+            record.tags.len()
+        )));
+    }
+    for (k, v) in &record.tags {
         let val = canonical_tag_value(v);
-        if val.len() <= MAX_TAG_VAL_BYTES {
-            ordered.push(OrderedIndexEntry {
-                index_id: IDX_BY_TAG.to_owned(),
-                sort_key: encode_tag_sort_key(k, &val, &record.id),
-                summary: summary_bytes.clone(),
-            });
+        if val.len() > MAX_TAG_VAL_BYTES {
+            return Err(RegistryError::Capacity(format!(
+                "tag '{k}' value {} bytes exceeds indexed limit {MAX_TAG_VAL_BYTES}",
+                val.len()
+            )));
         }
+        ordered.push(OrderedIndexEntry {
+            index_id: IDX_BY_TAG.to_owned(),
+            sort_key: encode_tag_sort_key(k, &val, &record.id),
+            summary: summary_bytes.clone(),
+        });
     }
 
     Ok(IndexMutations {

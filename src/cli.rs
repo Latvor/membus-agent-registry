@@ -5,9 +5,10 @@
 //! dependencies on the registry, platform and types modules it drives.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 
-use membus::{Client, Endpoint};
+use membus::{Client, Endpoint, TlsClientConfig};
 
 mod locality;
 
@@ -19,11 +20,25 @@ use crate::types::{
     RegisterRequest, RegistryError, UnregisterRequest, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
 };
 
+const DEFAULT_TOKEN_ENV: &str = "MEMBUS_TOKEN";
+
 const USAGE: &str = "\
 membus-agent-registry CLI (membus v2 direct client)
 
 Usage:
-  membus-agent-registry --endpoint tcp://HOST:PORT | --pipe PIPE [--namespace NS] <command> ...
+  membus-agent-registry (--endpoint tcp://HOST:PORT | --endpoint tls://HOST:PORT | --pipe PIPE)
+                        [--namespace NS] [--token-env VAR]
+                        [--tls-ca PATH [--tls-server-name NAME] [--tls-cert PATH --tls-key PATH]]
+                        <command> ...
+
+Transport & Auth:
+  --pipe PIPE            local Windows named pipe (\\\\.\\pipe\\<name> or \\\\.\\pipe\\LOCAL\\<name>)
+  --endpoint EP          loopback tcp://HOST:PORT, tls://HOST:PORT (with --tls-ca), or local pipe
+  --token-env VAR        read auth bearer token from env var VAR (default: MEMBUS_TOKEN if set;
+                         --token on argv is refused so secrets never leak in process listings)
+  --tls-ca PATH          CA certificate PEM for binary TCP/TLS (required for tls:// or remote TCP)
+  --tls-server-name NAME override TLS SNI/verification server name (default: endpoint host)
+  --tls-cert/--tls-key   optional client certificate and key PEM paths for mTLS (must be paired)
 
 Commands:
   register <id> <pid> [registration options]
@@ -52,19 +67,60 @@ Registration options:
   --compute-continuation-json JSON  --caller-exit-custody-json JSON
 ";
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliTransport {
+    NamedPipe(String),
+    Tcp {
+        addrs: Vec<SocketAddr>,
+        tls: Option<TlsClientConfig>,
+    },
+}
+
 #[derive(Debug)]
 struct CliArgs {
-    endpoint: Endpoint,
+    transport: CliTransport,
+    token: Option<String>,
     namespace: String,
     command: Vec<String>,
 }
 
+enum RawEndpoint {
+    NamedPipe(String),
+    Tcp {
+        raw: String,
+        host: String,
+        port: u16,
+        require_tls: bool,
+    },
+}
+
+#[derive(Default)]
+struct RawTlsFlags {
+    ca: Option<PathBuf>,
+    server_name: Option<String>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+impl RawTlsFlags {
+    fn any_set(&self) -> bool {
+        self.ca.is_some()
+            || self.server_name.is_some()
+            || self.cert.is_some()
+            || self.key.is_some()
+    }
+}
+
 fn validate_local_pipe_name(raw: &str) -> Result<String, String> {
-    let leaf = raw.strip_prefix(r"\\.\pipe\").ok_or_else(|| {
+    let rest = raw.strip_prefix(r"\\.\pipe\").ok_or_else(|| {
         format!(
             "named pipe '{raw}' must use local device prefix '\\\\.\\pipe\\<name>' (remote UNC paths are refused)"
         )
     })?;
+    let leaf = rest
+        .strip_prefix(r"LOCAL\")
+        .or_else(|| rest.strip_prefix(r"Local\"))
+        .unwrap_or(rest);
     if leaf.is_empty() {
         return Err("named pipe leaf name must not be empty".to_owned());
     }
@@ -76,22 +132,169 @@ fn validate_local_pipe_name(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
-fn parse_endpoint(raw: &str) -> Result<Endpoint, String> {
-    if let Some(addr_str) = raw.strip_prefix("tcp://") {
-        let addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("invalid tcp endpoint '{raw}': {e}"))?;
-        Ok(Endpoint::Tcp(addr))
+fn parse_host_port(raw: &str, host_port: &str) -> Result<(String, u16), String> {
+    let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid endpoint '{raw}': missing closing ']'"))?;
+        let port_str = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("invalid endpoint '{raw}': missing ':PORT'"))?;
+        (h, port_str)
     } else {
-        Ok(Endpoint::NamedPipe(validate_local_pipe_name(raw)?))
+        let (h, p) = host_port
+            .rsplit_once(':')
+            .ok_or_else(|| format!("invalid endpoint '{raw}': expected HOST:PORT"))?;
+        if h.contains(':') {
+            return Err(format!(
+                "invalid endpoint '{raw}': wrap IPv6 addresses in brackets like [::1]:PORT"
+            ));
+        }
+        (h, p)
+    };
+    if host.is_empty() || host.contains('/') || host.contains('\\') || host.contains('\0') {
+        return Err(format!("invalid endpoint host in '{raw}'"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|e| format!("invalid endpoint port in '{raw}': {e}"))?;
+    if port == 0 {
+        return Err(format!("invalid endpoint '{raw}': port must be non-zero"));
+    }
+    Ok((host.to_owned(), port))
+}
+
+fn parse_raw_endpoint(raw: &str) -> Result<RawEndpoint, String> {
+    if let Some(host_port) = raw.strip_prefix("tcp://") {
+        let (host, port) = parse_host_port(raw, host_port)?;
+        Ok(RawEndpoint::Tcp {
+            raw: raw.to_owned(),
+            host,
+            port,
+            require_tls: false,
+        })
+    } else if let Some(host_port) = raw.strip_prefix("tls://") {
+        let (host, port) = parse_host_port(raw, host_port)?;
+        Ok(RawEndpoint::Tcp {
+            raw: raw.to_owned(),
+            host,
+            port,
+            require_tls: true,
+        })
+    } else {
+        Ok(RawEndpoint::NamedPipe(validate_local_pipe_name(raw)?))
+    }
+}
+
+fn resolve_tcp_addrs(
+    raw: &str,
+    host: &str,
+    port: u16,
+    allow_non_loopback: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allow_non_loopback && !ip.is_loopback() {
+            return Err(format!(
+                "plaintext tcp:// endpoint '{raw}' must target a loopback address (use tls:// with --tls-ca for remote hosts)"
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve endpoint '{raw}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("endpoint '{raw}' resolved to no addresses"));
+    }
+    if !allow_non_loopback && !addrs.iter().all(|addr| addr.ip().is_loopback()) {
+        return Err(format!(
+            "plaintext tcp:// endpoint '{raw}' resolved to a non-loopback address (use tls:// with --tls-ca for remote hosts)"
+        ));
+    }
+    Ok(addrs)
+}
+
+fn build_transport(endpoint: RawEndpoint, tls: RawTlsFlags) -> Result<CliTransport, String> {
+    match endpoint {
+        RawEndpoint::NamedPipe(pipe) => {
+            if tls.any_set() {
+                return Err(
+                    "--tls-ca/--tls-server-name/--tls-cert/--tls-key cannot be used with a named pipe"
+                        .to_owned(),
+                );
+            }
+            Ok(CliTransport::NamedPipe(pipe))
+        }
+        RawEndpoint::Tcp {
+            raw,
+            host,
+            port,
+            require_tls,
+        } => {
+            if tls.cert.is_some() != tls.key.is_some() {
+                return Err("--tls-cert and --tls-key must be provided together".to_owned());
+            }
+            let tls_cfg = if require_tls || tls.any_set() {
+                let ca_pem_path = tls
+                    .ca
+                    .ok_or_else(|| format!("--tls-ca is required for TLS endpoint '{raw}'"))?;
+                let server_name = tls.server_name.unwrap_or_else(|| host.clone());
+                if server_name.is_empty() {
+                    return Err("--tls-server-name must not be empty".to_owned());
+                }
+                Some(TlsClientConfig {
+                    ca_pem_path,
+                    server_name,
+                    client_cert_pem_path: tls.cert,
+                    client_key_pem_path: tls.key,
+                })
+            } else {
+                None
+            };
+            let addrs = resolve_tcp_addrs(&raw, &host, port, tls_cfg.is_some())?;
+            Ok(CliTransport::Tcp {
+                addrs,
+                tls: tls_cfg,
+            })
+        }
+    }
+}
+
+fn resolve_token<F>(token_env: Option<&str>, env_lookup: F) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(var) = token_env {
+        if var.is_empty() {
+            return Err("--token-env requires a non-empty environment variable name".to_owned());
+        }
+        let val = env_lookup(var).unwrap_or_default();
+        if val.is_empty() {
+            return Err(format!(
+                "auth token environment variable '{var}' is unset or empty"
+            ));
+        }
+        Ok(Some(val))
+    } else {
+        Ok(env_lookup(DEFAULT_TOKEN_ENV).filter(|v| !v.is_empty()))
     }
 }
 
 fn parse_global(args: &[String]) -> Result<CliArgs, String> {
+    parse_global_with_env(args, |k| std::env::var(k).ok())
+}
+
+fn parse_global_with_env<F>(args: &[String], env_lookup: F) -> Result<CliArgs, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         return Err(format!("{USAGE}\n{}", locality::LOCALITY_USAGE));
     }
-    let mut endpoint: Option<Endpoint> = None;
+    let mut endpoint: Option<RawEndpoint> = None;
+    let mut tls = RawTlsFlags::default();
+    let mut token_env: Option<String> = None;
     let mut namespace = DEFAULT_NAMESPACE.to_owned();
     let mut rest = Vec::new();
     let mut i = 0;
@@ -100,12 +303,12 @@ fn parse_global(args: &[String]) -> Result<CliArgs, String> {
             "--endpoint" => {
                 i += 1;
                 let v = args.get(i).ok_or("--endpoint requires a value")?;
-                endpoint = Some(parse_endpoint(v)?);
+                endpoint = Some(parse_raw_endpoint(v)?);
             }
             "--pipe" => {
                 i += 1;
                 let v = args.get(i).ok_or("--pipe requires a value")?;
-                endpoint = Some(Endpoint::NamedPipe(validate_local_pipe_name(v)?));
+                endpoint = Some(RawEndpoint::NamedPipe(validate_local_pipe_name(v)?));
             }
             "--namespace" => {
                 i += 1;
@@ -113,6 +316,45 @@ fn parse_global(args: &[String]) -> Result<CliArgs, String> {
                     .get(i)
                     .ok_or("--namespace requires a value")?
                     .clone();
+            }
+            "--token" => {
+                return Err(format!(
+                    "--token is not accepted on the command line; set {DEFAULT_TOKEN_ENV} or pass --token-env VAR"
+                ));
+            }
+            "--token-env" => {
+                i += 1;
+                token_env = Some(
+                    args.get(i)
+                        .ok_or("--token-env requires an environment variable name")?
+                        .clone(),
+                );
+            }
+            "--tls-ca" => {
+                i += 1;
+                tls.ca = Some(PathBuf::from(
+                    args.get(i).ok_or("--tls-ca requires a PEM path")?,
+                ));
+            }
+            "--tls-server-name" => {
+                i += 1;
+                tls.server_name = Some(
+                    args.get(i)
+                        .ok_or("--tls-server-name requires a value")?
+                        .clone(),
+                );
+            }
+            "--tls-cert" => {
+                i += 1;
+                tls.cert = Some(PathBuf::from(
+                    args.get(i).ok_or("--tls-cert requires a PEM path")?,
+                ));
+            }
+            "--tls-key" => {
+                i += 1;
+                tls.key = Some(PathBuf::from(
+                    args.get(i).ok_or("--tls-key requires a PEM path")?,
+                ));
             }
             _ => {
                 rest.extend_from_slice(&args[i..]);
@@ -125,8 +367,11 @@ fn parse_global(args: &[String]) -> Result<CliArgs, String> {
     if rest.is_empty() {
         return Err("missing command".to_owned());
     }
+    let transport = build_transport(endpoint, tls)?;
+    let token = resolve_token(token_env.as_deref(), env_lookup)?;
     Ok(CliArgs {
-        endpoint,
+        transport,
+        token,
         namespace,
         command: rest,
     })
@@ -375,10 +620,46 @@ async fn read_scope(
     serde_json::to_value(page).map_err(|e| e.to_string())
 }
 
+async fn connect_client(cli: &CliArgs) -> Result<Client, String> {
+    let client = match &cli.transport {
+        CliTransport::NamedPipe(pipe) => Client::connect(&Endpoint::NamedPipe(pipe.clone()))
+            .await
+            .map_err(|e| format!("connect failed: {e}"))?,
+        CliTransport::Tcp { addrs, tls } => {
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in addrs {
+                let res = match tls {
+                    None => Client::connect(&Endpoint::Tcp(*addr)).await,
+                    Some(tls_cfg) => Client::connect_tcp_tls(*addr, tls_cfg).await,
+                };
+                match res {
+                    Ok(c) => {
+                        connected = Some(c);
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            connected.ok_or_else(|| {
+                format!(
+                    "connect failed: {}",
+                    last_err.map_or_else(|| "no addresses".to_owned(), |e| e.to_string())
+                )
+            })?
+        }
+    };
+    if let Some(token) = &cli.token {
+        client
+            .authenticate(token)
+            .await
+            .map_err(|e| format!("authenticate failed: {e}"))?;
+    }
+    Ok(client)
+}
+
 async fn run(cli: CliArgs) -> Result<serde_json::Value, String> {
-    let client = Client::connect(&cli.endpoint)
-        .await
-        .map_err(|e| format!("connect failed: {e}"))?;
+    let client = connect_client(&cli).await?;
     let reg = AgentRegistryV2::new(client, cli.namespace);
 
     let cmd = cli.command[0].as_str();
@@ -585,28 +866,77 @@ mod cli_tests {
 
     #[test]
     fn accepts_valid_local_pipe_and_tcp_endpoints() {
-        let pipe = parse_global(&s(&["--pipe", r"\\.\pipe\membus-local", "counts"]))
-            .expect("valid local pipe");
+        let no_env = |_: &str| None;
+        for valid_pipe in [
+            r"\\.\pipe\membus-local",
+            r"\\.\pipe\LOCAL\membus-v2",
+            r"\\.\pipe\Local\membus-v2",
+        ] {
+            let pipe = parse_global_with_env(&s(&["--pipe", valid_pipe, "counts"]), no_env)
+                .expect("valid local pipe");
+            assert_eq!(pipe.transport, CliTransport::NamedPipe(valid_pipe.to_owned()));
+            let via_ep = parse_global_with_env(&s(&["--endpoint", valid_pipe, "counts"]), no_env)
+                .expect("valid local pipe via --endpoint");
+            assert_eq!(
+                via_ep.transport,
+                CliTransport::NamedPipe(valid_pipe.to_owned())
+            );
+        }
+
+        let tcp = parse_global_with_env(
+            &s(&["--endpoint", "tcp://127.0.0.1:4321", "counts"]),
+            no_env,
+        )
+        .expect("valid loopback tcp");
         assert_eq!(
-            pipe.endpoint,
-            Endpoint::NamedPipe(r"\\.\pipe\membus-local".to_owned())
+            tcp.transport,
+            CliTransport::Tcp {
+                addrs: vec!["127.0.0.1:4321".parse().expect("addr")],
+                tls: None,
+            }
         );
 
-        let tcp = parse_global(&s(&["--endpoint", "tcp://127.0.0.1:4321", "counts"]))
-            .expect("valid tcp");
+        let ipv6 = parse_global_with_env(
+            &s(&["--endpoint", "tcp://[::1]:4321", "counts"]),
+            no_env,
+        )
+        .expect("valid ipv6 loopback tcp");
         assert_eq!(
-            tcp.endpoint,
-            Endpoint::Tcp("127.0.0.1:4321".parse().expect("addr"))
+            ipv6.transport,
+            CliTransport::Tcp {
+                addrs: vec!["[::1]:4321".parse().expect("addr")],
+                tls: None,
+            }
         );
+
+        let localhost = parse_global_with_env(
+            &s(&["--endpoint", "tcp://localhost:4321", "counts"]),
+            no_env,
+        )
+        .expect("localhost hostname must resolve to loopback");
+        match localhost.transport {
+            CliTransport::Tcp { addrs, tls } => {
+                assert!(!addrs.is_empty());
+                assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 4321));
+                assert!(tls.is_none());
+            }
+            CliTransport::NamedPipe(_) => panic!("expected TCP transport"),
+        }
     }
 
     #[test]
     fn rejects_remote_unc_and_malformed_named_pipes() {
+        let no_env = |_: &str| None;
         let bad_pipes = [
             r"\\attacker\pipe\evil",
             r"\\192.168.1.5\pipe\membus",
             r"\\?\pipe\membus",
             r"\\.\pipe\",
+            r"\\.\pipe\LOCAL\",
+            r"\\.\pipe\Local\",
+            r"\\.\pipe\LOCAL\a\b",
+            r"\\.\pipe\LOCAL\..",
+            r"\\.\pipe\Global\membus-v2",
             r"\\.\pipe\foo/bar",
             r"\\.\pipe\foo\bar",
             r"\\.\pipe\..",
@@ -616,14 +946,136 @@ mod cli_tests {
         ];
         for bad in bad_pipes {
             assert!(
-                parse_global(&s(&["--pipe", bad, "counts"])).is_err(),
+                parse_global_with_env(&s(&["--pipe", bad, "counts"]), no_env).is_err(),
                 "--pipe must reject '{bad}'"
             );
             assert!(
-                parse_global(&s(&["--endpoint", bad, "counts"])).is_err(),
+                parse_global_with_env(&s(&["--endpoint", bad, "counts"]), no_env).is_err(),
                 "--endpoint must reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn enforces_loopback_plaintext_tls_options_and_env_only_tokens() {
+        let no_env = |_: &str| None;
+        // Non-loopback plaintext tcp:// is refused.
+        for bad in [
+            "tcp://192.168.1.5:4321",
+            "tcp://0.0.0.0:4321",
+            "tcp://[::]:4321",
+        ] {
+            assert!(
+                parse_global_with_env(&s(&["--endpoint", bad, "counts"]), no_env).is_err(),
+                "plaintext must reject non-loopback '{bad}'"
+            );
+        }
+
+        // TLS allows remote IP with --tls-ca and optional mTLS cert+key.
+        let tls_remote = parse_global_with_env(
+            &s(&[
+                "--endpoint",
+                "tls://192.168.1.5:4321",
+                "--tls-ca",
+                "ca.pem",
+                "--tls-server-name",
+                "membus.internal",
+                "--tls-cert",
+                "client.pem",
+                "--tls-key",
+                "client.key",
+                "counts",
+            ]),
+            no_env,
+        )
+        .expect("remote TLS endpoint with CA and mTLS");
+        assert_eq!(
+            tls_remote.transport,
+            CliTransport::Tcp {
+                addrs: vec!["192.168.1.5:4321".parse().unwrap()],
+                tls: Some(TlsClientConfig {
+                    ca_pem_path: PathBuf::from("ca.pem"),
+                    server_name: "membus.internal".to_owned(),
+                    client_cert_pem_path: Some(PathBuf::from("client.pem")),
+                    client_key_pem_path: Some(PathBuf::from("client.key")),
+                }),
+            }
+        );
+
+        // tls:// without --tls-ca, unpaired cert/key, or TLS on named pipe are refused.
+        assert!(parse_global_with_env(
+            &s(&["--endpoint", "tls://127.0.0.1:4321", "counts"]),
+            no_env
+        )
+        .is_err());
+        assert!(parse_global_with_env(
+            &s(&[
+                "--endpoint",
+                "tls://127.0.0.1:4321",
+                "--tls-ca",
+                "ca.pem",
+                "--tls-cert",
+                "client.pem",
+                "counts",
+            ]),
+            no_env
+        )
+        .is_err());
+        assert!(parse_global_with_env(
+            &s(&[
+                "--pipe",
+                r"\\.\pipe\LOCAL\membus-v2",
+                "--tls-ca",
+                "ca.pem",
+                "counts",
+            ]),
+            no_env
+        )
+        .is_err());
+
+        // --token in argv is refused; tokens come only from env vars.
+        assert!(parse_global_with_env(
+            &s(&[
+                "--endpoint",
+                "tcp://127.0.0.1:4321",
+                "--token",
+                "argv-fixture-val",
+                "counts",
+            ]),
+            no_env
+        )
+        .is_err());
+        let default_env = parse_global_with_env(
+            &s(&["--endpoint", "tcp://127.0.0.1:4321", "counts"]),
+            |k| (k == DEFAULT_TOKEN_ENV).then(|| "env-fixture-val".to_owned()),
+        )
+        .expect("default MEMBUS_TOKEN env");
+        assert_eq!(default_env.token.as_deref(), Some("env-fixture-val"));
+
+        let custom_env = parse_global_with_env(
+            &s(&[
+                "--endpoint",
+                "tcp://127.0.0.1:4321",
+                "--token-env",
+                "CUSTOM_TOK",
+                "counts",
+            ]),
+            |k| (k == "CUSTOM_TOK").then(|| "custom-fixture-val".to_owned()),
+        )
+        .expect("custom --token-env");
+        assert_eq!(custom_env.token.as_deref(), Some("custom-fixture-val"));
+
+        assert!(parse_global_with_env(
+            &s(&[
+                "--endpoint",
+                "tcp://127.0.0.1:4321",
+                "--token-env",
+                "MISSING_TOK",
+                "counts",
+            ]),
+            no_env
+        )
+        .is_err());
     }
 
     #[test]
