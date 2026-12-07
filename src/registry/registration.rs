@@ -77,6 +77,7 @@ pub(super) fn plan_registration(
 
     if let Some(pos) = position {
         if record.registrations[pos] == registrations[pos]
+            && record.tags == AgentRecord::merged_tags(&registrations)
             && fence.map(|g| g.generation) == record.lease_generation
             && fence.map(|g| g.resource.as_str()) == record.lease_resource.as_deref()
             && next_logical_id == record.logical_id

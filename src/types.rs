@@ -484,12 +484,17 @@ impl AgentRecord {
         }
     }
 
-    /// Recompute merged active tags deterministically from all contributions
+    /// Recompute merged active tags deterministically from live contributions
     /// (launcher tags first, then host tags, so live host tags override launcher tags).
+    /// When no contribution is live, fall back to all contributions to preserve historical tags.
     pub fn merged_tags(registrations: &[RegistrationEntry]) -> BTreeMap<String, serde_json::Value> {
+        let has_live = registrations.iter().any(|r| r.state == AgentState::Up);
         let mut merged = BTreeMap::new();
         for kind in [RegistrationKind::Launcher, RegistrationKind::Host] {
-            for entry in registrations.iter().filter(|r| r.kind == kind) {
+            for entry in registrations
+                .iter()
+                .filter(|r| r.kind == kind && (!has_live || r.state == AgentState::Up))
+            {
                 for (k, v) in &entry.tags {
                     merged.insert(k.clone(), v.clone());
                 }
@@ -782,7 +787,7 @@ pub fn validate_identity_policy_fields(
     Ok(())
 }
 
-/// Validate tag map size and individual key bounds.
+/// Validate tag map size, individual key bounds, and canonical indexed value bounds.
 pub fn validate_tags(tags: &BTreeMap<String, serde_json::Value>) -> Result<(), RegistryError> {
     let encoded = serde_json::to_vec(tags)
         .map_err(|e| RegistryError::InvalidArgument(format!("invalid tags: {e}")))?;
@@ -798,10 +803,17 @@ pub fn validate_tags(tags: &BTreeMap<String, serde_json::Value>) -> Result<(), R
             tags.len()
         )));
     }
-    for k in tags.keys() {
+    for (k, v) in tags {
         if k.is_empty() || k.len() > MAX_TAG_KEY_BYTES || k.as_bytes().contains(&0) {
             return Err(RegistryError::InvalidArgument(format!(
                 "tag key must be 1..={MAX_TAG_KEY_BYTES} UTF-8 bytes without NUL"
+            )));
+        }
+        let canonical = canonical_tag_value(v);
+        if canonical.len() > MAX_TAG_VAL_BYTES {
+            return Err(RegistryError::Capacity(format!(
+                "tag '{k}' value {} bytes exceeds indexed limit {MAX_TAG_VAL_BYTES}",
+                canonical.len()
             )));
         }
     }

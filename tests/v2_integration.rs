@@ -2372,3 +2372,313 @@ async fn eligibility_update_preserves_exact_identity_and_host_cas() {
     );
     assert!(saved.record.headless_capable);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_register_forwards_identity_and_enforces_headless_policy() {
+    let env = TestEnv::start().await;
+    let membus::Endpoint::Tcp(addr) = env._server_handle.endpoint() else {
+        panic!("expected TCP fixture");
+    };
+    let endpoint = format!("tcp://{addr}");
+    let namespace = env.registry.namespace().to_owned();
+
+    let run_cli = |args: Vec<String>| {
+        let endpoint = endpoint.clone();
+        let namespace = namespace.clone();
+        async move {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_membus-agent-registry"));
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.args(["--endpoint", &endpoint, "--namespace", &namespace]);
+            cmd.args(args);
+            tokio::task::spawn_blocking(move || cmd.output())
+                .await
+                .expect("join cli")
+                .expect("spawn cli")
+        }
+    };
+
+    // 1. Allowed harness via `register-launcher` with bare `--headless-capable`.
+    let out = run_cli(
+        [
+            "register-launcher",
+            "cli-eligible",
+            "4101",
+            "--creation-filetime",
+            "1001",
+            "--logical-id",
+            "worker-alpha",
+            "--canonical-harness",
+            r"tools\Codex.EXE",
+            "--headless-capable",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let eligible: membus_agent_registry::VersionedAgent =
+        serde_json::from_slice(&out.stdout).expect("decode eligible");
+    assert_eq!(eligible.record.logical_id.as_deref(), Some("worker-alpha"));
+    assert_eq!(eligible.record.canonical_harness.as_deref(), Some("codex"));
+    assert!(eligible.record.headless_capable);
+
+    // 2. Prohibited harness with `--headless-capable` fails closed and writes nothing.
+    let denied = run_cli(
+        [
+            "register",
+            "cli-prohibited-opt-in",
+            "4102",
+            "--creation-filetime",
+            "1002",
+            "--canonical-harness",
+            "antigravity",
+            "--headless-capable",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .await;
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("prohibited"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(env
+        .registry
+        .get("cli-prohibited-opt-in")
+        .await
+        .expect("get")
+        .is_none());
+
+    // 3. Prohibited harness without `--headless-capable` persists canonical_harness and blocks elevation/overwrite.
+    let inbound = run_cli(
+        [
+            "register",
+            "cli-prohibited-inbound",
+            "4103",
+            "--creation-filetime",
+            "1003",
+            "--canonical-harness",
+            "antigravity",
+            "--headless-capable",
+            "false",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .await;
+    assert!(
+        inbound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inbound.stderr)
+    );
+    let baseline: membus_agent_registry::VersionedAgent =
+        serde_json::from_slice(&inbound.stdout).expect("decode inbound");
+    assert_eq!(
+        baseline.record.canonical_harness.as_deref(),
+        Some("antigravity")
+    );
+    assert!(!baseline.record.headless_capable);
+
+    let elevate = run_cli(
+        [
+            "register",
+            "cli-prohibited-inbound",
+            "4103",
+            "--creation-filetime",
+            "1003",
+            "--canonical-harness",
+            "codex",
+            "--headless-capable=true",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .await;
+    assert!(!elevate.status.success());
+    let persisted = env
+        .registry
+        .get("cli-prohibited-inbound")
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(persisted.kv_version, baseline.kv_version);
+    assert!(!persisted.record.headless_capable);
+}
+
+#[tokio::test]
+async fn down_contribution_tags_never_override_live_contributions() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let id = "relaunch-tag-agent";
+    let old_host = ProcessIdentity::new(5101, 2001);
+    let launcher = ProcessIdentity::new(5102, 2002);
+    let new_host = ProcessIdentity::new(5103, 2003);
+
+    // 1. Host registers on m1 with host-only & prohibited tags, then dies via kernel-down.
+    let mut h1 = RegisterRequest::new(id, old_host);
+    h1.tags.insert("node_id".into(), json!("m1"));
+    h1.tags.insert("host_only".into(), json!("stale"));
+    h1.tags.insert("harness".into(), json!("antigravity"));
+    reg.register_host(h1).await.expect("register old host");
+
+    let downed = reg
+        .publish_kernel_down(id, old_host, DownBasis::KernelWaitExactIdentity)
+        .await
+        .expect("kernel down")
+        .expect("updated");
+    assert_eq!(downed.record.state, AgentState::Down);
+    assert_eq!(downed.record.tags.get("node_id"), Some(&json!("m1")));
+
+    // 2. Launcher relaunches on m2 with eligible headless opt-in: Down host tags must not override or poison!
+    let mut l2 = RegisterRequest::new(id, launcher);
+    l2.tags.insert("node_id".into(), json!("m2"));
+    l2.canonical_harness = Some("codex".into());
+    l2.headless_capable = true;
+    let relaunched = reg
+        .register_launcher(l2)
+        .await
+        .expect("register launcher on m2");
+    assert_eq!(relaunched.record.state, AgentState::Pending);
+    assert!(relaunched.record.headless_capable);
+    assert_eq!(relaunched.record.tags.get("node_id"), Some(&json!("m2")));
+    assert!(!relaunched.record.tags.contains_key("host_only"));
+    assert!(!relaunched.record.tags.contains_key("harness"));
+
+    let on_m2 = reg
+        .collect(&membus_agent_registry::AgentScope::node("m2").expect("node m2"))
+        .await
+        .expect("collect m2");
+    assert_eq!(
+        on_m2.items.iter().map(|v| v.record.id.as_str()).collect::<Vec<_>>(),
+        vec![id]
+    );
+    let on_m1 = reg
+        .collect(&membus_agent_registry::AgentScope::node("m1").expect("node m1"))
+        .await
+        .expect("collect m1");
+    assert!(on_m1.items.is_empty());
+
+    // 3. Live host on m3 overrides launcher m2 while Up; once host unregisters, launcher m2 tags return immediately.
+    let mut h3 = RegisterRequest::new(id, new_host);
+    h3.tags.insert("node_id".into(), json!("m3"));
+    h3.tags.insert("host_live".into(), json!("yes"));
+    h3.canonical_harness = Some("codex".into());
+    h3.headless_capable = true;
+    let live = reg.register_host(h3).await.expect("register host on m3");
+    assert_eq!(live.record.tags.get("node_id"), Some(&json!("m3")));
+    assert_eq!(live.record.tags.get("host_live"), Some(&json!("yes")));
+
+    let after_unreg = reg
+        .unregister(UnregisterRequest::new(id, new_host))
+        .await
+        .expect("unregister host on m3");
+    assert_eq!(after_unreg.record.state, AgentState::Pending);
+    assert_eq!(after_unreg.record.tags.get("node_id"), Some(&json!("m2")));
+    assert!(!after_unreg.record.tags.contains_key("host_live"));
+
+    let on_m3 = reg
+        .collect(&membus_agent_registry::AgentScope::node("m3").expect("node m3"))
+        .await
+        .expect("collect m3");
+    assert!(on_m3.items.is_empty());
+    let on_m2_again = reg
+        .collect(&membus_agent_registry::AgentScope::node("m2").expect("node m2"))
+        .await
+        .expect("collect m2 again");
+    assert_eq!(
+        on_m2_again
+            .items
+            .iter()
+            .map(|v| v.record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
+
+    // 4. Same check for `publish_kernel_down` while launcher remains Up.
+    let k_host = ProcessIdentity::new(5104, 2004);
+    let mut h4 = RegisterRequest::new(id, k_host);
+    h4.tags.insert("node_id".into(), json!("m4"));
+    h4.canonical_harness = Some("codex".into());
+    h4.headless_capable = true;
+    reg.register_host(h4).await.expect("register host on m4");
+    let after_kdown = reg
+        .publish_kernel_down(id, k_host, DownBasis::KernelWaitExactIdentity)
+        .await
+        .expect("kernel down m4")
+        .expect("updated");
+    assert_eq!(after_kdown.record.state, AgentState::Pending);
+    assert_eq!(after_kdown.record.tags.get("node_id"), Some(&json!("m2")));
+    let on_m4 = reg
+        .collect(&membus_agent_registry::AgentScope::node("m4").expect("node m4"))
+        .await
+        .expect("collect m4");
+    assert!(on_m4.items.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_tag_values_fail_closed_and_max_indexed_values_appear_in_by_tag() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let max_bytes = membus_agent_registry::types::MAX_TAG_VAL_BYTES;
+
+    // 1. 513-byte string tag value fails closed with Capacity and does not persist.
+    let mut too_long = RegisterRequest::new("tag-too-long", ProcessIdentity::new(6101, 3001));
+    too_long
+        .tags
+        .insert("note".into(), json!("x".repeat(max_bytes + 1)));
+    let err = reg
+        .register_host(too_long)
+        .await
+        .expect_err("oversized string tag must fail closed");
+    assert!(matches!(err, RegistryError::Capacity(_)));
+    assert!(reg.get("tag-too-long").await.expect("get").is_none());
+
+    // 2. Non-string JSON tag whose canonical serialization exceeds 512 bytes also fails closed.
+    let mut too_long_obj =
+        RegisterRequest::new("tag-too-long-obj", ProcessIdentity::new(6102, 3002));
+    too_long_obj.tags.insert(
+        "payload".into(),
+        json!({ "blob": "y".repeat(max_bytes) }),
+    );
+    let obj_err = reg
+        .register_host(too_long_obj)
+        .await
+        .expect_err("oversized object tag must fail closed");
+    assert!(matches!(obj_err, RegistryError::Capacity(_)));
+
+    // 3. Exact boundary (512-byte string) succeeds and is truthfully indexed in complete by_tag scan.
+    let mut exact = RegisterRequest::new("tag-exact-512", ProcessIdentity::new(6103, 3003));
+    let exact_val = "z".repeat(max_bytes);
+    exact.tags.insert("note".into(), json!(exact_val));
+    reg.register_host(exact)
+        .await
+        .expect("exact 512-byte tag value must succeed");
+
+    let collected = reg
+        .collect(&membus_agent_registry::AgentScope::Tag {
+            key: "note".into(),
+            value: None,
+        })
+        .await
+        .expect("collect by_tag note");
+    assert!(collected.is_complete());
+    assert_eq!(
+        collected
+            .items
+            .iter()
+            .map(|v| v.record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tag-exact-512"]
+    );
+}

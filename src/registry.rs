@@ -206,6 +206,9 @@ impl AgentRegistryV2 {
 
         let next_state = AgentRecord::compute_state(&record.registrations);
         record.state = next_state;
+        if next_state != AgentState::Down {
+            record.tags = AgentRecord::merged_tags(&record.registrations);
+        }
         record.last_event = EventKind::RegistrationDown;
         let keep_kernel_basis = record
             .down_basis
@@ -264,6 +267,9 @@ impl AgentRegistryV2 {
             }
 
             record.state = AgentRecord::compute_state(&record.registrations);
+            if record.state != AgentState::Down {
+                record.tags = AgentRecord::merged_tags(&record.registrations);
+            }
             record.last_event = EventKind::KernelDown;
             if record.process == identity || record.state == AgentState::Down {
                 record.down_basis = Some(basis);

@@ -15,8 +15,8 @@ use crate::platform::inspect_live_pid;
 use crate::registry::AgentRegistryV2;
 use crate::roster::RosterPolicy;
 use crate::types::{
-    AgentScope, AgentState, PageCursor, ProcessIdentity, RegisterRequest, RegistryError,
-    UnregisterRequest, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
+    AgentScope, AgentState, CallerExitCustody, ComputeContinuation, PageCursor, ProcessIdentity,
+    RegisterRequest, RegistryError, UnregisterRequest, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT,
 };
 
 const USAGE: &str = "\
@@ -48,6 +48,7 @@ Paging (listing commands):
 
 Registration options:
   --creation-filetime U64  --registration-id ID  --socket S  --codec-id C  --tags-json JSON
+  --logical-id ID  --canonical-harness HARNESS  --headless-capable [true|false]
   --compute-continuation-json JSON  --caller-exit-custody-json JSON
 ";
 
@@ -148,11 +149,31 @@ fn parse_tags_json(raw: &str) -> Result<BTreeMap<String, serde_json::Value>, Str
     Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-async fn register(
-    reg: &AgentRegistryV2,
-    cmd: &str,
-    tail: &[String],
-) -> Result<serde_json::Value, String> {
+#[derive(Debug)]
+struct ParsedRegisterArgs {
+    id: String,
+    pid: u32,
+    creation: Option<u64>,
+    registration_id: Option<String>,
+    socket: Option<String>,
+    codec_id: Option<String>,
+    logical_id: Option<String>,
+    canonical_harness: Option<String>,
+    headless_capable: bool,
+    tags: BTreeMap<String, serde_json::Value>,
+    compute_continuation: Option<ComputeContinuation>,
+    caller_exit_custody: Option<CallerExitCustody>,
+}
+
+fn parse_bool_flag_value(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("invalid {flag} value '{other}': expected true or false")),
+    }
+}
+
+fn parse_register_args(cmd: &str, tail: &[String]) -> Result<ParsedRegisterArgs, String> {
     if tail.len() < 2 {
         return Err(format!("{cmd} requires <id> <pid>"));
     }
@@ -160,48 +181,87 @@ async fn register(
     let pid: u32 = tail[1]
         .parse()
         .map_err(|_| "pid must be an unsigned 32-bit integer")?;
-    let mut creation = None;
-    let mut req_id = None;
-    let mut socket = None;
-    let mut codec_id = None;
-    let mut tags = BTreeMap::new();
-    let mut compute_continuation = None;
-    let mut caller_exit_custody = None;
+    let mut parsed = ParsedRegisterArgs {
+        id,
+        pid,
+        creation: None,
+        registration_id: None,
+        socket: None,
+        codec_id: None,
+        logical_id: None,
+        canonical_harness: None,
+        headless_capable: false,
+        tags: BTreeMap::new(),
+        compute_continuation: None,
+        caller_exit_custody: None,
+    };
     let mut i = 2;
     while i < tail.len() {
         let flag = tail[i].as_str();
+        if let Some(raw) = flag.strip_prefix("--headless-capable=") {
+            parsed.headless_capable = parse_bool_flag_value("--headless-capable", raw)?;
+            i += 1;
+            continue;
+        }
+        if flag == "--headless-capable" {
+            match tail.get(i + 1).map(String::as_str) {
+                Some(next) if !next.starts_with("--") => {
+                    parsed.headless_capable = parse_bool_flag_value("--headless-capable", next)?;
+                    i += 2;
+                }
+                _ => {
+                    parsed.headless_capable = true;
+                    i += 1;
+                }
+            }
+            continue;
+        }
         i += 1;
         let val = tail
             .get(i)
             .ok_or_else(|| format!("{flag} requires a value"))?;
         match flag {
             "--creation-filetime" => {
-                creation = Some(val.parse::<u64>().map_err(|_| "invalid creation-filetime")?);
+                parsed.creation = Some(val.parse::<u64>().map_err(|_| "invalid creation-filetime")?);
             }
-            "--registration-id" => req_id = Some(val.clone()),
-            "--socket" => socket = Some(val.clone()),
-            "--codec-id" => codec_id = Some(val.clone()),
-            "--tags-json" => tags = parse_tags_json(val)?,
+            "--registration-id" => parsed.registration_id = Some(val.clone()),
+            "--socket" => parsed.socket = Some(val.clone()),
+            "--codec-id" => parsed.codec_id = Some(val.clone()),
+            "--logical-id" => parsed.logical_id = Some(val.clone()),
+            "--canonical-harness" => parsed.canonical_harness = Some(val.clone()),
+            "--tags-json" => parsed.tags = parse_tags_json(val)?,
             "--compute-continuation-json" => {
-                compute_continuation =
+                parsed.compute_continuation =
                     Some(serde_json::from_str(val).map_err(|e| format!("invalid {flag}: {e}"))?);
             }
             "--caller-exit-custody-json" => {
-                caller_exit_custody =
+                parsed.caller_exit_custody =
                     Some(serde_json::from_str(val).map_err(|e| format!("invalid {flag}: {e}"))?);
             }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
-    let proc_id = resolve_process(pid, creation)?;
-    let mut req = RegisterRequest::new(id, proc_id);
-    req.registration_id = req_id;
-    req.socket = socket;
-    req.codec_id = codec_id;
-    req.tags = tags;
-    req.compute_continuation = compute_continuation;
-    req.caller_exit_custody = caller_exit_custody;
+    Ok(parsed)
+}
+
+async fn register(
+    reg: &AgentRegistryV2,
+    cmd: &str,
+    tail: &[String],
+) -> Result<serde_json::Value, String> {
+    let parsed = parse_register_args(cmd, tail)?;
+    let proc_id = resolve_process(parsed.pid, parsed.creation)?;
+    let mut req = RegisterRequest::new(parsed.id, proc_id);
+    req.registration_id = parsed.registration_id;
+    req.socket = parsed.socket;
+    req.codec_id = parsed.codec_id;
+    req.logical_id = parsed.logical_id;
+    req.canonical_harness = parsed.canonical_harness;
+    req.headless_capable = parsed.headless_capable;
+    req.tags = parsed.tags;
+    req.compute_continuation = parsed.compute_continuation;
+    req.caller_exit_custody = parsed.caller_exit_custody;
     let res = if cmd == "register-launcher" {
         reg.register_launcher(req).await
     } else {
@@ -564,5 +624,79 @@ mod cli_tests {
                 "--endpoint must reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn register_args_parse_identity_and_headless_flags() {
+        let bare = parse_register_args(
+            "register",
+            &s(&[
+                "agent-1",
+                "42",
+                "--logical-id",
+                "worker-1",
+                "--canonical-harness",
+                "Codex_CLI",
+                "--headless-capable",
+                "--tags-json",
+                r#"{"node_id":"m2"}"#,
+            ]),
+        )
+        .expect("bare --headless-capable");
+        assert_eq!(bare.id, "agent-1");
+        assert_eq!(bare.pid, 42);
+        assert_eq!(bare.logical_id.as_deref(), Some("worker-1"));
+        assert_eq!(bare.canonical_harness.as_deref(), Some("Codex_CLI"));
+        assert!(bare.headless_capable);
+        assert_eq!(bare.tags.get("node_id"), Some(&serde_json::json!("m2")));
+
+        let explicit_false = parse_register_args(
+            "register-launcher",
+            &s(&[
+                "agent-2",
+                "43",
+                "--canonical-harness",
+                "antigravity",
+                "--headless-capable",
+                "false",
+            ]),
+        )
+        .expect("explicit false");
+        assert!(!explicit_false.headless_capable);
+        assert_eq!(
+            explicit_false.canonical_harness.as_deref(),
+            Some("antigravity")
+        );
+
+        let eq_true = parse_register_args(
+            "register",
+            &s(&["agent-3", "44", "--headless-capable=true"]),
+        )
+        .expect("equals true");
+        assert!(eq_true.headless_capable);
+
+        let trailing_bare = parse_register_args(
+            "register",
+            &s(&["agent-4", "45", "--headless-capable"]),
+        )
+        .expect("trailing bare flag");
+        assert!(trailing_bare.headless_capable);
+
+        assert!(parse_register_args(
+            "register",
+            &s(&["agent-5", "46", "--headless-capable", "maybe"]),
+        )
+        .is_err());
+        assert!(parse_register_args(
+            "register",
+            &s(&["agent-6", "47", "--headless-capable=yes"]),
+        )
+        .is_err());
+        assert!(parse_register_args("register", &s(&["agent-7", "48", "--logical-id"])).is_err());
+        assert!(parse_register_args(
+            "register",
+            &s(&["agent-8", "49", "--canonical-harness"]),
+        )
+        .is_err());
     }
 }
