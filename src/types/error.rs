@@ -21,12 +21,13 @@ pub enum RegistryError {
     #[error("capacity exceeded: {0}")]
     Capacity(String),
 
-    /// The subscription cursor predates the retained log or belongs to a different epoch.
+    /// The cursor can be below the log horizon, ahead of the head, or in a different epoch.
+    /// The earliest available sequence and current epoch alone do not tell which.
     ///
     /// If subscribing failed, call [`AgentRegistryV2::resync_and_subscribe`](crate::AgentRegistryV2::resync_and_subscribe).
     /// On an existing subscription, call [`AgentSubscription::resync_from_snapshot`](crate::AgentSubscription::resync_from_snapshot).
-    /// Use the returned snapshot as the new baseline before processing live events.
-    /// Starting at the current head alone skips missed changes and cannot rebuild that state.
+    /// Apply the returned snapshot before processing live events. Starting at the head
+    /// skips missed changes and cannot rebuild that state.
     #[error(
         "subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}"
     )]
@@ -96,8 +97,9 @@ impl RegistryError {
 
     /// Returns `true` if the caller must correct the request or underlying data.
     ///
-    /// [`Self::Gap`] returns `false` because a fresh snapshot restores continuity.
-    /// Waiting cannot make the old cursor valid again.
+    /// [`Self::Gap`] returns `false` because a snapshot can restore continuity.
+    /// Log growth can make a future cursor valid, but retrying it skips changes
+    /// through that position.
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::InvalidArgument(_)
@@ -124,8 +126,8 @@ impl RegistryError {
 
     /// Returns `true` when the operation may succeed after recovery.
     ///
-    /// For [`Self::Gap`], resynchronize from a snapshot before continuing.
-    /// Retrying the same cursor cannot recover the missing changes.
+    /// [`Self::Gap`] is retryable after snapshot recovery. Successful admission
+    /// of the same cursor later does not restore missed changes.
     pub fn is_retryable(&self) -> bool {
         !self.is_permanent()
     }

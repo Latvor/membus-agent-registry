@@ -1654,6 +1654,93 @@ async fn signal_broker_push_wakes_and_gap_resync() {
 }
 
 #[tokio::test]
+async fn subscribe_cursor_bounds_and_exclusive_delivery() {
+    let env = TestEnv::start().await;
+    let reg = &env.registry;
+    let put = |i: u32| {
+        reg.register_host(RegisterRequest::new(
+            format!("cursor-{i}"),
+            ProcessIdentity::new(900 + i, 900 + u64::from(i)),
+        ))
+    };
+
+    timeout(Duration::from_secs(10), async {
+        for i in 1..=4 {
+            put(i).await.expect("seed log");
+        }
+        let epoch = env.storage.epoch();
+        let head = env.storage.latest_seq();
+        assert_ne!(epoch, 0);
+        assert!(head <= u64::MAX - 2);
+        env.storage.trim_log_before(head).expect("trim log");
+        let horizon = env.storage.log_horizon_seq();
+        assert!(0 < horizon && horizon < head);
+
+        // The horizon is a valid cursor immediately before the first retained event.
+        let floor = reg.subscribe(epoch, horizon).await.expect("at horizon");
+        assert_eq!(floor.last_seq(), horizon);
+        let mut control = reg.subscribe(epoch, head).await.expect("at head");
+        assert_eq!(control.last_seq(), head);
+        for (requested_epoch, cursor) in [
+            (epoch, horizon - 1),
+            (epoch, head + 1),
+            (epoch.wrapping_add(1).max(1), head),
+            (0, head + 1),
+        ] {
+            let gap = reg
+                .subscribe(requested_epoch, cursor)
+                .await
+                .err()
+                .expect("invalid cursor admitted");
+            assert!(!gap.is_permanent());
+            assert!(gap.is_retryable());
+            assert!(
+                matches!(gap, RegistryError::Gap { earliest_available_seq, current_epoch }
+                if earliest_available_seq == horizon + 1 && current_epoch == epoch),
+                "unexpected error for ({requested_epoch}, {cursor}): {gap:?}"
+            );
+        }
+        assert_eq!(env.storage.latest_seq(), head);
+
+        // The rejected position becomes valid, but a retry skips the write that reached it.
+        put(5).await.expect("advance to rejected cursor");
+        assert_eq!(env.storage.latest_seq(), head + 1);
+        let mut retry = reg
+            .subscribe(epoch, head + 1)
+            .await
+            .expect("retry at new head");
+        let (snapshot, _resumed) = reg.resync_and_subscribe().await.expect("recover snapshot");
+        assert_eq!((snapshot.epoch, snapshot.snapshot_seq), (epoch, head + 1));
+        let mut ids: Vec<_> = snapshot
+            .agents
+            .iter()
+            .map(|a| a.record.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            ["cursor-1", "cursor-2", "cursor-3", "cursor-4", "cursor-5"]
+        );
+
+        put(6).await.expect("write after retry");
+        let first = control
+            .next_event()
+            .await
+            .expect("control stream")
+            .expect("control event");
+        let next = retry
+            .next_event()
+            .await
+            .expect("retry stream")
+            .expect("retry event");
+        assert_eq!((first.seq, first.agent_id.as_str()), (head + 1, "cursor-5"));
+        assert_eq!((next.seq, next.agent_id.as_str()), (head + 2, "cursor-6"));
+    })
+    .await
+    .expect("cursor regression timed out");
+}
+
+#[tokio::test]
 async fn launcher_last_kernel_down_sets_down_basis_on_pending_to_down() {
     let env = TestEnv::start().await;
     let reg = &env.registry;

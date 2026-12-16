@@ -423,9 +423,13 @@ impl AgentRegistryV2 {
 
     /// Subscribe to live push updates on `agent/` via `membus` v2 `SignalBroker::subscribe_each_change`.
     ///
-    /// Pass `epoch = 0, since_seq = 0` to subscribe from the current head, or resume from a
-    /// previously observed `(epoch, last_seq)`. Returns [`RegistryError::Gap`] when the requested
-    /// cursor is behind the trimmed log horizon or from a prior epoch.
+    /// Subscribe to changes strictly after the supplied cursor. Only `(0, 0)` starts
+    /// at the current head. Otherwise, epoch zero selects the current epoch and
+    /// `since_seq` remains explicit. The log horizon and latest sequence are both valid.
+    ///
+    /// A sequence below the horizon or above the latest sequence, or a different
+    /// nonzero epoch, can return [`RegistryError::Gap`]. Use [`Self::resync_and_subscribe`]
+    /// and apply its snapshot before processing live events.
     pub async fn subscribe(
         &self,
         epoch: u64,
