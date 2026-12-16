@@ -900,9 +900,13 @@ impl AgentSubscription {
 
     /// Await the next live change event on `agent/`.
     ///
-    /// Returns [`RegistryError::Gap`] if the backing commit log was trimmed past the
-    /// subscription cursor or the server restarted with a new epoch. Call
-    /// [`Self::resync_from_snapshot`] to re-establish a consistent baseline and resume.
+    /// If the log is trimmed past the unread position, the stream can report
+    /// [`RegistryError::Gap`]. With a working connection, call [`Self::resync_from_snapshot`]
+    /// and apply the returned snapshot before processing more events.
+    ///
+    /// A restart can interrupt the connection with `RegistryError::Membus(MembusError::Closed)`.
+    /// After reconnecting, subscribing with a stale epoch can return `Gap`.
+    /// A stream that ends without an error returns `Ok(None)`.
     pub async fn next_event(&mut self) -> Result<Option<AgentChangeEvent>, RegistryError> {
         let Some(ev) = self
             .sub
