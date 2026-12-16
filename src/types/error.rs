@@ -21,6 +21,12 @@ pub enum RegistryError {
     #[error("capacity exceeded: {0}")]
     Capacity(String),
 
+    /// The subscription cursor predates the retained log or belongs to a different epoch.
+    ///
+    /// If subscribing failed, call [`AgentRegistryV2::resync_and_subscribe`](crate::AgentRegistryV2::resync_and_subscribe).
+    /// On an existing subscription, call [`AgentSubscription::resync_from_snapshot`](crate::AgentSubscription::resync_from_snapshot).
+    /// Use the returned snapshot as the new baseline before processing live events.
+    /// Starting at the current head alone skips missed changes and cannot rebuild that state.
     #[error(
         "subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}"
     )]
@@ -88,7 +94,10 @@ impl RegistryError {
         }
     }
 
-    /// Whether retrying the exact same operation cannot succeed without a caller or data change.
+    /// Returns `true` if the caller must correct the request or underlying data.
+    ///
+    /// [`Self::Gap`] returns `false` because a fresh snapshot restores continuity.
+    /// Waiting cannot make the old cursor valid again.
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::InvalidArgument(_)
@@ -113,7 +122,10 @@ impl RegistryError {
         }
     }
 
-    /// Whether retrying the operation may succeed after transient contention or transport recovery.
+    /// Returns `true` when the operation may succeed after recovery.
+    ///
+    /// For [`Self::Gap`], resynchronize from a snapshot before continuing.
+    /// Retrying the same cursor cannot recover the missing changes.
     pub fn is_retryable(&self) -> bool {
         !self.is_permanent()
     }

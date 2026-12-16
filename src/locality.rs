@@ -2,7 +2,7 @@
 //!
 //! Each registered agent may carry one [`AgentLocality`] record bound to its current agent
 //! generation: the home neighborhood its context is anchored in, its recent cross-neighborhood
-//! [`BridgeHop`]s, home versus cross-neighborhood read counts (`locality_ratio`) and its active
+//! [`BridgeHop`](crate::BridgeHop)s, home versus cross-neighborhood read counts (`locality_ratio`) and its active
 //! [`ZoneOfInfluence`]. Every write is one `commit_indexed_tx` guarded by the agent record's
 //! version (the agent must still be live in the same generation) and the locality record's
 //! version, maintaining the `locality_by_home`, `zone_by_home` and `zone_by_cell` indexes.
