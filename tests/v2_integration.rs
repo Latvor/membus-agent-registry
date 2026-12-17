@@ -2847,7 +2847,7 @@ async fn legacy_oversized_tag_rows_fail_closed_on_load_and_index_build() {
         Err(RegistryError::Corrupt(_))
     ));
 
-    // Overwrite storage directly (simulating a pre-315e698f writer): load fails closed as Corrupt.
+    // Overwrite storage directly (simulating a pre-migration writer): load fails closed as Corrupt.
     let key = membus_agent_registry::agent_key("legacy-tag-agent").unwrap();
     let bytes = serde_json::to_vec(&legacy).unwrap();
     reg.client()

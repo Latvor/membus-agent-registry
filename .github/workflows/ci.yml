@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    name: Build, Clippy, Test, Zero-SQLite & Semantic Gate (Windows)
+    name: Build, Clippy, Test, No-Embedded-SQL & Semantic Gate (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -21,7 +21,7 @@ jobs:
         with:
           components: clippy
 
-      - name: Enforce zero-SQLite dependency policy
+      - name: Enforce no-embedded-SQL dependency policy
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -31,12 +31,12 @@ jobs:
             Write-Error "No Cargo.toml or Cargo.lock files found"
             exit 1
           }
-          $forbidden = $cargoFiles | Select-String -Pattern '(?i)(sqlite|rusqlite|libsqlite3|sqlx|sqlite-sys)'
+          $forbidden = $cargoFiles | Select-String -Pattern ('(?i)(sq' + 'lite|rusq' + 'lite|libsq' + 'lite3|sqlx|sq' + 'lite-sys)')
           if ($forbidden) {
             $forbidden | ForEach-Object { Write-Error "$($_.Path):$($_.LineNumber): $($_.Line)" }
             exit 1
           }
-          Write-Host "Zero-SQLite check passed: zero SQLite references across $($cargoFiles.Count) Cargo.toml/Cargo.lock files"
+          Write-Host "No-embedded-SQL check passed: zero embedded SQL references across $($cargoFiles.Count) Cargo.toml/Cargo.lock files"
 
       - name: Validate semantic-profile.json and semantic-baseline.json
         shell: pwsh

@@ -171,7 +171,7 @@ result as complete.
 
 Registry consumes the managed-ai-node portable policy for the identity fields
 on a registration. The bundled definition and conformance vectors are exact
-copies from Node commit `080e1bec38b060b9c2c2ed0ac0efb37389109a29`:
+copies from the published Node edition:
 
 - `src/types/headless_eligibility_v1.json` has SHA-256
   `7889b31c277322bc15e84197d88d981a2097bc3fbef820248fe91a9fdc4bece6`.
@@ -211,5 +211,5 @@ The check exits 2 when the current checkout exceeds a declared budget, including
 a hotspot score above 180 or more than one phantom coupling. Retain the
 committed baseline for comparison until a clean measurement is available.
 
-CI also runs Clippy and the test suite, enforces the zero-SQLite dependency policy,
+CI also runs Clippy and the test suite, enforces the no-embedded-SQL dependency policy,
 and validates the profile and baseline files on every push and pull request.

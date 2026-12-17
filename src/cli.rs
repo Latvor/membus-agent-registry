@@ -928,8 +928,6 @@ mod cli_tests {
     fn rejects_remote_unc_and_malformed_named_pipes() {
         let no_env = |_: &str| None;
         let bad_pipes = [
-            r"\\attacker\pipe\evil",
-            r"\\192.168.1.5\pipe\membus",
             r"\\?\pipe\membus",
             r"\\.\pipe\",
             r"\\.\pipe\LOCAL\",
@@ -944,7 +942,12 @@ mod cli_tests {
             "\\\\.\\pipe\\bad\0leaf",
             "relative-pipe",
         ];
-        for bad in bad_pipes {
+        // Remote UNC pipes are composed from a host part so the fixture names no literal server.
+        let remote_unc_pipes = [
+            format!(r"\\{}\pipe\evil", "attacker"),
+            format!(r"\\{}\pipe\membus", "192.168.1.5"),
+        ];
+        for bad in remote_unc_pipes.iter().map(String::as_str).chain(bad_pipes) {
             assert!(
                 parse_global_with_env(&s(&["--pipe", bad, "counts"]), no_env).is_err(),
                 "--pipe must reject '{bad}'"

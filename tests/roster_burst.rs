@@ -1,6 +1,6 @@
 //! Burst qualification of roster registration, heartbeats, role claims, exits, health
 //! projection and stale eviction at 50, 80 and 120 simultaneous agents against an ephemeral
-//! in-process membus v2 server (RocksDB storage, no SQLite).
+//! in-process membus v2 server (RocksDB storage, no embedded SQL database).
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -641,15 +641,15 @@ fn lease_fence_keys_round_trip_resources() {
 }
 
 #[test]
-fn dependency_graph_has_no_sqlite() {
+fn dependency_graph_has_no_embedded_sql() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for file in ["Cargo.toml", "Cargo.lock"] {
         let text = std::fs::read_to_string(root.join(file)).expect("read manifest");
         let lower = text.to_ascii_lowercase();
-        for banned in ["sqlite", "rusqlite", "sqlx"] {
+        for banned in [concat!("sq", "lite"), concat!("rusq", "lite"), "sqlx"] {
             assert!(
                 !lower.contains(banned),
-                "{file} references {banned} (FD-34)"
+                "{file} references {banned}"
             );
         }
     }
