@@ -26,7 +26,7 @@ fn definition() -> &'static EligibilityDefinition {
         let definition: EligibilityDefinition =
             serde_json::from_str(include_str!("headless_eligibility_v1.json"))
                 .expect("valid bundled Node eligibility definition");
-        assert_eq!(definition.format, "managed-ai-node/headless-eligibility");
+        assert_eq!(definition.format, "agent-node/headless-eligibility");
         assert_eq!(definition.edition, 1);
         assert_eq!(definition.policy_version, HEADLESS_POLICY_VERSION);
         definition

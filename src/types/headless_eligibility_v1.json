@@ -1,5 +1,5 @@
 {
-  "format": "managed-ai-node/headless-eligibility",
+  "format": "agent-node/headless-eligibility",
   "edition": 1,
   "policy_version": 1,
   "compact_substrings": ["antigravity", "gemini"],

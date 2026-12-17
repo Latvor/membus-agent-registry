@@ -175,7 +175,7 @@ Node edition. The conformance vectors are the same data with the drive-letter
 colon of two path vectors written as the JSON escape `\u003a`:
 
 - `src/types/headless_eligibility_v1.json` has SHA-256
-  `7889b31c277322bc15e84197d88d981a2097bc3fbef820248fe91a9fdc4bece6`.
+  `4fd5041ff4bf35c7bd3445a19a82a6a5c594e533036ed6f69dbe69100d7d4997`.
 - `tests/fixtures/headless_eligibility_vectors_v1.json` has SHA-256
   `edb912768e14eba64a158526a49bdcec6026c3d4768745766c7a82671983a60a`.
 
