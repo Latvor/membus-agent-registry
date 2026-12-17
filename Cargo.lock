@@ -1577,7 +1577,7 @@ dependencies = [
 [[package]]
 name = "membus"
 version = "2.0.0"
-source = "git+https://github.com/Latvor/membus-oss?rev=5e08c0a697c1f36c87aaca72d15dd9661b5e212a#5e08c0a697c1f36c87aaca72d15dd9661b5e212a"
+source = "git+https://github.com/Latvor/membus-public?rev=608babdd8f042c66b2a35c817142e2e82cb78bd0#608babdd8f042c66b2a35c817142e2e82cb78bd0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1587,6 +1587,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "parking_lot",
  "ring",
  "rocksdb",
