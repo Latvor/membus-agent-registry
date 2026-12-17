@@ -1,4 +1,4 @@
-//! Offline adapter for the published managed-ai-node headless eligibility definition.
+//! Offline adapter for the published Node headless eligibility definition.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

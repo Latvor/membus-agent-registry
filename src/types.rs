@@ -58,7 +58,7 @@ pub const PROTOCOL_VERSION: &str = "membus.agent-registry/2";
 /// Maximum UTF-8 byte length of a canonical harness identifier.
 pub const MAX_HARNESS_BYTES: usize = 128;
 
-/// Standard tag key associating an agent with a multi-machine local node (`managed-ai-node`).
+/// Standard tag key associating an agent with a multi-machine local node.
 pub const NODE_ID_TAG_KEY: &str = "node_id";
 
 /// Resource prefix for multi-machine node liveness heartbeat leases (`node/<node_id>`).

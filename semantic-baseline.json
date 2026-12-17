@@ -1,7 +1,6 @@
 {
   "schema_version": 1,
   "repo_label": "membus-agent-registry",
-  "commit": "3633c7ab9db5b1cdc41ab80fbf091e9c4ae3047f",
   "git_available": true,
   "git_window": 100,
   "git_commits_scanned": 48,

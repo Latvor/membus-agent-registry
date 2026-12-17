@@ -169,7 +169,7 @@ result as complete.
 
 ## Headless eligibility
 
-Registry consumes the managed-ai-node portable policy for the identity fields
+Registry consumes the Node portable policy for the identity fields
 on a registration. The bundled definition is an exact copy from the published
 Node edition. The conformance vectors are the same data with the drive-letter
 colon of two path vectors written as the JSON escape `\u003a`:
@@ -194,23 +194,10 @@ cargo test --locked --no-fail-fast
 
 ## Semantic Quality Controls
 
-This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/Latvor/semantic-profiler-oss) via `semantic-profile.json` and `semantic-baseline.json`.
+`semantic-profile.json` and `semantic-baseline.json` record architectural layer
+boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and
+write-target isolation. CI validates the structure and budgets of both files on every
+push and pull request. The live measurement against them runs outside this repository's
+public CI.
 
-The live semantic-budget job runs independently of the test suite. It checks
-the current checkout with the pinned profiler and uses `semantic-baseline.json`
-for comparison. It fetches full history so the check can use up to 100 commits
-reachable from the checked-out `HEAD`. To reproduce it in PowerShell, use a
-fresh, non-shallow clone at the revision under test.
-
-```powershell
-$profilerRoot = Join-Path $env:TEMP semantic-profiler
-cargo install --git https://github.com/Latvor/semantic-profiler-oss.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root $profilerRoot
-& "$profilerRoot/bin/semantic-profiler.exe" check . --require-profile --base semantic-baseline.json --window 100
-```
-
-The check exits 2 when the current checkout exceeds a declared budget, including
-a hotspot score above 180 or more than one phantom coupling. Retain the
-committed baseline for comparison until a clean measurement is available.
-
-CI also runs Clippy and the test suite, enforces the no-embedded-SQL dependency policy,
-and validates the profile and baseline files on every push and pull request.
+CI also runs Clippy and the test suite and enforces the no-embedded-SQL dependency policy.
