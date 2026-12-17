@@ -94,6 +94,7 @@ async fn edge_present(
                     rel_filter: Some(predicate.as_bytes().to_vec()),
                     after_cursor,
                     limit: WITNESS_PAGE_LIMIT,
+                    max_bytes: None,
                 },
             )
             .await

@@ -278,6 +278,8 @@ impl ProcessWatcher {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = Result<Client, MembusError>> + Send + 'static,
     {
+        // The publisher owns the retry cadence and counts wait errors, so busy refusals reach it.
+        let registry = registry.without_busy_retry();
         if config.max_watched_processes == 0 || config.max_agents_per_process == 0 {
             return Err(RegistryError::InvalidArgument(
                 "watcher capacity limits must be non-zero".to_owned(),
@@ -729,7 +731,7 @@ where
                             res = timeout(MEMBUS_ATTEMPT_TIMEOUT, reconnect()) => res,
                         };
                         if let Ok(Ok(client)) = reconnected {
-                            registry = AgentRegistryV2::new(client, registry.namespace());
+                            registry = AgentRegistryV2::new(client, registry.namespace()).without_busy_retry();
                         }
                     } else {
                         let count = notice.agent_ids.len() as u64;

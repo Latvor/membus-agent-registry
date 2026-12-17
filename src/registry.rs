@@ -24,12 +24,12 @@ use self::registration::{
 };
 
 use crate::types::{
-    agent_key, decode_agent_id, encode_state_prefix,
-    lease_fence_key, node_lease_resource, validate_id,
-    validate_registration_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord, AgentScope,
-    AgentState, DownBasis, EventKind, PageCoverage, PageCursor, ProcessIdentity, RegisterRequest,
-    RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest, VersionedAgent,
-    AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_STATE, MAX_PAGE_LIMIT,
+    agent_key, decode_agent_id, encode_state_prefix, lease_fence_key, node_lease_resource,
+    validate_id, validate_registration_id, AgentChangeEvent, AgentCounts, AgentPage, AgentRecord,
+    AgentScope, AgentState, DownBasis, EventKind, PageCoverage, PageCursor, ProcessIdentity,
+    RegisterRequest, RegistrationKind, RegistryError, ResyncSnapshot, UnregisterRequest,
+    VersionedAgent, AGENT_KEY_PREFIX, DEFAULT_NAMESPACE, DEFAULT_PAGE_LIMIT, IDX_BY_STATE,
+    MAX_PAGE_LIMIT,
 };
 
 const MAX_KERNEL_DOWN_RETRIES: usize = 8;
@@ -40,6 +40,7 @@ pub struct AgentRegistryV2 {
     client: Client,
     namespace: String,
     ack: Ack,
+    busy_retry: bool,
 }
 
 impl AgentRegistryV2 {
@@ -49,12 +50,20 @@ impl AgentRegistryV2 {
             client,
             namespace: namespace.into(),
             ack: Ack::Flush,
+            busy_retry: true,
         }
     }
 
     /// Construct a registry client using [`DEFAULT_NAMESPACE`] and `Ack::Flush`.
     pub fn with_default_namespace(client: Client) -> Self {
         Self::new(client, DEFAULT_NAMESPACE)
+    }
+
+    /// Return busy refusals from Membus to the caller at once instead of repeating them for a
+    /// short while. The process watcher uses this because it keeps its own retry policy.
+    pub fn without_busy_retry(mut self) -> Self {
+        self.busy_retry = false;
+        self
     }
 
     /// Override the acknowledgement mode. Records carrying compute continuation
@@ -210,9 +219,7 @@ impl AgentRegistryV2 {
             record.tags = AgentRecord::merged_tags(&record.registrations);
         }
         record.last_event = EventKind::RegistrationDown;
-        let keep_kernel_basis = record
-            .down_basis
-            .is_some_and(DownBasis::is_kernel_proof);
+        let keep_kernel_basis = record.down_basis.is_some_and(DownBasis::is_kernel_proof);
         if next_state == AgentState::Down {
             if !keep_kernel_basis {
                 record.down_basis = Some(DownBasis::CallerReported);
@@ -301,9 +308,7 @@ impl AgentRegistryV2 {
 
     /// Open a server-pinned MVCC snapshot for multi-page consistent reads with zero RAM ViewCache.
     pub async fn open_snapshot(&self) -> Result<AgentSnapshot, RegistryError> {
-        let snap = self
-            .client
-            .open_snapshot()
+        let snap = self.retry_busy(|| self.client.open_snapshot())
             .await
             .map_err(RegistryError::from_membus)?;
         Ok(AgentSnapshot {
@@ -400,16 +405,24 @@ impl AgentRegistryV2 {
         holder: &str,
         ttl_ms: u64,
     ) -> Result<LeaseGrant, RegistryError> {
-        self.acquire_lease(&node_lease_resource(node_id)?, holder, ttl_ms).await
+        self.acquire_lease(&node_lease_resource(node_id)?, holder, ttl_ms)
+            .await
     }
 
     /// Renew an active multi-machine node liveness heartbeat lease.
-    pub async fn renew_node_lease(&self, grant: &LeaseGrant, ttl_ms: u64) -> Result<LeaseGrant, RegistryError> {
+    pub async fn renew_node_lease(
+        &self,
+        grant: &LeaseGrant,
+        ttl_ms: u64,
+    ) -> Result<LeaseGrant, RegistryError> {
         self.renew_lease(grant, ttl_ms).await
     }
 
     /// Inspect token-free liveness metadata for multi-machine `node_id`.
-    pub async fn inspect_node_lease(&self, node_id: &str) -> Result<Option<LeaseInfo>, RegistryError> {
+    pub async fn inspect_node_lease(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<LeaseInfo>, RegistryError> {
         self.inspect_lease(&node_lease_resource(node_id)?).await
     }
 
@@ -436,9 +449,7 @@ impl AgentRegistryV2 {
         since_seq: u64,
     ) -> Result<AgentSubscription, RegistryError> {
         let (eff_epoch, eff_seq) = if epoch == 0 && since_seq == 0 {
-            let health = self
-                .client
-                .health()
+            let health = self.retry_busy(|| self.client.health())
                 .await
                 .map_err(RegistryError::from_membus)?;
             (health.epoch, health.latest_seq)
@@ -465,9 +476,7 @@ impl AgentRegistryV2 {
     pub async fn resync_and_subscribe(
         &self,
     ) -> Result<(ResyncSnapshot, AgentSubscription), RegistryError> {
-        let health = self
-            .client
-            .health()
+        let health = self.retry_busy(|| self.client.health())
             .await
             .map_err(RegistryError::from_membus)?;
         let snap = self.open_snapshot().await?;
@@ -511,11 +520,12 @@ impl AgentRegistryV2 {
         ttl_ms: u64,
     ) -> Result<LeaseGrant, RegistryError> {
         let fence_key = lease_fence_key(resource)?;
-        let grant = self
-            .client
-            .acquire_lease(&self.namespace, resource, holder, ttl_ms)
-            .await
-            .map_err(RegistryError::from_membus)?;
+        let grant = self.retry_busy(|| {
+            self.client
+                .acquire_lease(&self.namespace, resource, holder, ttl_ms)
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
         if let Err(fence) = self.advance_lease_fence(&fence_key, grant.generation).await {
             return match self.release_lease(&grant).await {
                 Ok(()) => Err(fence),
@@ -534,9 +544,7 @@ impl AgentRegistryV2 {
         generation: u64,
     ) -> Result<(), RegistryError> {
         for _ in 0..8 {
-            let existing = self
-                .client
-                .get(&self.namespace, fence_key)
+            let existing = self.retry_busy(|| self.client.get(&self.namespace, fence_key))
                 .await
                 .map_err(RegistryError::from_membus)?;
             let expected = match existing {
@@ -573,7 +581,12 @@ impl AgentRegistryV2 {
                     value: generation.to_be_bytes().to_vec(),
                 },
             }];
-            match self.client.commit_tx(guards, mutations, self.ack).await {
+            match self.retry_busy(|| {
+                self.client
+                    .commit_tx(guards.clone(), mutations.clone(), self.ack)
+            })
+            .await
+            {
                 Ok(_) => return Ok(()),
                 Err(membus::MembusError::Conflict { .. } | membus::MembusError::TxConflict(_)) => {
                     continue;
@@ -593,8 +606,8 @@ impl AgentRegistryV2 {
         ttl_ms: u64,
     ) -> Result<LeaseGrant, RegistryError> {
         self.validate_grant_namespace(grant)?;
-        self.client
-            .renew_lease(
+        self.retry_busy(|| {
+            self.client.renew_lease(
                 &self.namespace,
                 &grant.resource,
                 &grant.holder,
@@ -602,29 +615,30 @@ impl AgentRegistryV2 {
                 &grant.token,
                 ttl_ms,
             )
-            .await
-            .map_err(RegistryError::from_membus)
+        })
+        .await
+        .map_err(RegistryError::from_membus)
     }
 
     /// Release an active fenced lease while preserving monotonic generation history.
     pub async fn release_lease(&self, grant: &LeaseGrant) -> Result<(), RegistryError> {
         self.validate_grant_namespace(grant)?;
-        self.client
-            .release_lease(
+        self.retry_busy(|| {
+            self.client.release_lease(
                 &self.namespace,
                 &grant.resource,
                 &grant.holder,
                 grant.generation,
                 &grant.token,
             )
-            .await
-            .map_err(RegistryError::from_membus)
+        })
+        .await
+        .map_err(RegistryError::from_membus)
     }
 
     /// Inspect public lease metadata; deliberately returns token-free [`LeaseInfo`].
     pub async fn inspect_lease(&self, resource: &str) -> Result<Option<LeaseInfo>, RegistryError> {
-        self.client
-            .inspect_lease(&self.namespace, resource)
+        self.retry_busy(|| self.client.inspect_lease(&self.namespace, resource))
             .await
             .map_err(RegistryError::from_membus)
     }
@@ -847,7 +861,11 @@ impl AgentSnapshot {
                         "dangling index posting for agent '{id}'"
                     )));
                 };
-                items.push(decode_stored_agent(&id, stored.meta.version, &stored.value)?);
+                items.push(decode_stored_agent(
+                    &id,
+                    stored.meta.version,
+                    &stored.value,
+                )?);
             }
         }
 
@@ -923,8 +941,9 @@ impl AgentSubscription {
         let agent_id = decode_agent_id(&ev.key)?;
         let record_hint = match &ev.value_hint {
             Some(bytes) => {
-                let rec: AgentRecord = serde_json::from_slice(bytes)
-                    .map_err(|e| RegistryError::Corrupt(format!("signal value_hint decode: {e}")))?;
+                let rec: AgentRecord = serde_json::from_slice(bytes).map_err(|e| {
+                    RegistryError::Corrupt(format!("signal value_hint decode: {e}"))
+                })?;
                 rec.validate(&agent_id)?;
                 Some(rec)
             }

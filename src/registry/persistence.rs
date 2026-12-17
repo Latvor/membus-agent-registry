@@ -1,8 +1,8 @@
 //! Persist agent records and their indexes under Membus version and lease guards.
 
 use membus::{
-    Ack, ExpectedVersion, IndexedMutation, LeaseGrant, LeaseGuard, MutationOp, VersionGuard,
-    WriteMutation,
+    Ack, ExpectedVersion, IndexedMutation, LeaseGrant, LeaseGuard, MembusError, MutationOp,
+    VersionGuard, WriteMutation,
 };
 
 use super::{decode_stored_agent, AgentRegistryV2};
@@ -14,9 +14,7 @@ impl AgentRegistryV2 {
     /// Point-read the current committed [`VersionedAgent`] for `agent_id`.
     pub async fn get(&self, agent_id: &str) -> Result<Option<VersionedAgent>, RegistryError> {
         let key = agent_key(agent_id)?;
-        let Some(stored) = self
-            .client
-            .get(&self.namespace, &key)
+        let Some(stored) = self.retry_busy(|| self.client.get(&self.namespace, &key))
             .await
             .map_err(RegistryError::from_membus)?
         else {
@@ -32,26 +30,29 @@ impl AgentRegistryV2 {
         expected_kv_version: ExpectedVersion,
     ) -> Result<(), RegistryError> {
         let key = agent_key(agent_id)?;
-        self.client
-            .remove_indexed(&self.namespace, &key, self.ack, expected_kv_version, None)
-            .await
-            .map_err(RegistryError::from_membus)?;
+        self.retry_busy(|| {
+            self.client
+                .remove_indexed(&self.namespace, &key, self.ack, expected_kv_version, None)
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
         Ok(())
     }
 
     /// Validate whether `grant` still holds an active unexpired lease.
     pub async fn validate_lease(&self, grant: &LeaseGrant) -> Result<bool, RegistryError> {
         self.validate_grant_namespace(grant)?;
-        self.client
-            .validate_lease(
+        self.retry_busy(|| {
+            self.client.validate_lease(
                 &self.namespace,
                 &grant.resource,
                 &grant.holder,
                 grant.generation,
                 &grant.token,
             )
-            .await
-            .map_err(RegistryError::from_membus)
+        })
+        .await
+        .map_err(RegistryError::from_membus)
     }
 
     pub(super) async fn prepare_lease_fence(
@@ -68,9 +69,7 @@ impl AgentRegistryV2 {
         }
 
         let fence_key = lease_fence_key(&grant.resource)?;
-        let existing = self
-            .client
-            .get(&self.namespace, &fence_key)
+        let existing = self.retry_busy(|| self.client.get(&self.namespace, &fence_key))
             .await
             .map_err(RegistryError::from_membus)?;
 
@@ -190,17 +189,24 @@ impl AgentRegistryV2 {
             search_op: None,
         });
 
-        let commit = if lease_guards.is_empty() {
-            self.client
-                .commit_indexed_tx(guards, mutations, ack)
-                .await
-                .map_err(RegistryError::from_membus)?
-        } else {
-            self.client
-                .commit_indexed_tx_with_leases(guards, lease_guards, mutations, ack)
-                .await
-                .map_err(RegistryError::from_membus)?
-        };
+        let commit = self.retry_busy(|| async {
+            if lease_guards.is_empty() {
+                self.client
+                    .commit_indexed_tx(guards.clone(), mutations.clone(), ack)
+                    .await
+            } else {
+                self.client
+                    .commit_indexed_tx_with_leases(
+                        guards.clone(),
+                        lease_guards.clone(),
+                        mutations.clone(),
+                        ack,
+                    )
+                    .await
+            }
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
 
         let kv_version = *commit
             .versions
@@ -208,6 +214,38 @@ impl AgentRegistryV2 {
             .ok_or_else(|| RegistryError::Corrupt("missing committed version".to_owned()))?;
 
         Ok(VersionedAgent { kv_version, record })
+    }
+}
+
+/// Total time one call may spend repeating busy refusals before the error is returned.
+const BUSY_RETRY_BUDGET_MS: u64 = 2_000;
+/// Longest single wait between busy repeats, whatever the server hints.
+const BUSY_RETRY_CEILING_MS: u64 = 100;
+
+impl AgentRegistryV2 {
+    /// Repeat `call` while Membus answers with back-pressure, waiting the server's retry hint.
+    ///
+    /// A busy refusal is issued before the operation takes effect, and every registry write
+    /// carries version or lease guards, so repeating it cannot apply it twice. After the
+    /// budget the last busy error is returned unchanged.
+    pub(crate) async fn retry_busy<T, F, Fut>(&self, mut call: F) -> Result<T, MembusError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, MembusError>>,
+    {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(BUSY_RETRY_BUDGET_MS);
+        loop {
+            match call().await {
+                Err(MembusError::Busy { retry_after_ms, .. })
+                    if self.busy_retry && std::time::Instant::now() < deadline =>
+                {
+                    let wait = u64::from(retry_after_ms).clamp(1, BUSY_RETRY_CEILING_MS);
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+                other => return other,
+            }
+        }
     }
 }
 

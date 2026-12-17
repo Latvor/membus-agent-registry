@@ -23,11 +23,11 @@ pub use collisions::MAX_CELL_POSTINGS;
 
 use crate::registry::AgentRegistryV2;
 use crate::types::{
-    agent_key, build_locality_index_mutations, locality_home_batch_key,
-    locality_home_batch_prefix, locality_hop_receipt_key, locality_hop_receipt_prefix,
-    locality_key, validate_locality_id, AgentLocality, AgentState, BridgeHopClaim,
-    BridgeHopReceipt, BridgeWitnessGraph, HomeReadBatchReceipt, RegistryError, VersionedAgent,
-    VersionedLocality, ZoneOfInfluence, MAX_PAGE_LIMIT,
+    agent_key, build_locality_index_mutations, locality_home_batch_key, locality_home_batch_prefix,
+    locality_hop_receipt_key, locality_hop_receipt_prefix, locality_key, validate_locality_id,
+    AgentLocality, AgentState, BridgeHopClaim, BridgeHopReceipt, BridgeWitnessGraph,
+    HomeReadBatchReceipt, RegistryError, VersionedAgent, VersionedLocality, ZoneOfInfluence,
+    MAX_PAGE_LIMIT,
 };
 
 const MAX_LOCALITY_CAS_RETRIES: usize = 8;
@@ -40,9 +40,7 @@ impl AgentRegistryV2 {
         agent_id: &str,
     ) -> Result<Option<VersionedLocality>, RegistryError> {
         let key = locality_key(agent_id)?;
-        let Some(stored) = self
-            .client()
-            .get(self.namespace(), &key)
+        let Some(stored) = self.retry_busy(|| self.client().get(self.namespace(), &key))
             .await
             .map_err(RegistryError::from_membus)?
         else {
@@ -307,16 +305,18 @@ impl AgentRegistryV2 {
         let Some(stored) = self.locality(agent_id).await? else {
             return Ok(false);
         };
-        self.client()
-            .remove_indexed(
+        let key = locality_key(agent_id)?;
+        self.retry_busy(|| {
+            self.client().remove_indexed(
                 self.namespace(),
-                &locality_key(agent_id)?,
+                &key,
                 self.ack(),
                 ExpectedVersion::Version(stored.kv_version),
                 None,
             )
-            .await
-            .map_err(RegistryError::from_membus)?;
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
         self.clear_receipt_prefix(&locality_hop_receipt_prefix(agent_id)?)
             .await?;
         self.clear_receipt_prefix(&locality_home_batch_prefix(agent_id)?)
@@ -328,9 +328,7 @@ impl AgentRegistryV2 {
         &self,
         key: &[u8],
     ) -> Result<Option<BridgeHopReceipt>, RegistryError> {
-        let Some(stored) = self
-            .client()
-            .get(self.namespace(), key)
+        let Some(stored) = self.retry_busy(|| self.client().get(self.namespace(), key))
             .await
             .map_err(RegistryError::from_membus)?
         else {
@@ -345,9 +343,7 @@ impl AgentRegistryV2 {
         &self,
         key: &[u8],
     ) -> Result<Option<HomeReadBatchReceipt>, RegistryError> {
-        let Some(stored) = self
-            .client()
-            .get(self.namespace(), key)
+        let Some(stored) = self.retry_busy(|| self.client().get(self.namespace(), key))
             .await
             .map_err(RegistryError::from_membus)?
         else {
@@ -361,31 +357,31 @@ impl AgentRegistryV2 {
     async fn clear_receipt_prefix(&self, prefix: &[u8]) -> Result<(), RegistryError> {
         let mut after_key = None;
         loop {
-            let page = self
-                .client()
-                .scan_prefix(
+            let page = self.retry_busy(|| {
+                self.client().scan_prefix(
                     self.namespace(),
                     prefix,
                     ScanOptions {
-                        after_key,
+                        after_key: after_key.clone(),
                         limit: MAX_PAGE_LIMIT,
                         max_bytes: RECEIPT_SCAN_MAX_BYTES,
                     },
                     None,
                 )
-                .await
-                .map_err(RegistryError::from_membus)?;
+            })
+            .await
+            .map_err(RegistryError::from_membus)?;
             for rec in &page.records {
-                let _ = self
-                    .client()
-                    .remove_indexed(
+                let _ = self.retry_busy(|| {
+                    self.client().remove_indexed(
                         self.namespace(),
                         &rec.key,
                         self.ack(),
                         ExpectedVersion::Version(rec.meta.version),
                         None,
                     )
-                    .await;
+                })
+                .await;
             }
             after_key = page.next_cursor.filter(|_| page.truncated);
             if after_key.is_none() {
@@ -521,11 +517,12 @@ impl AgentRegistryV2 {
             // Other agents act on witnessed hops and replay receipts; make them durable.
             Ack::Flush
         };
-        let commit = self
-            .client()
-            .commit_indexed_tx(guards, mutations, ack)
-            .await
-            .map_err(RegistryError::from_membus)?;
+        let commit = self.retry_busy(|| {
+            self.client()
+                .commit_indexed_tx(guards.clone(), mutations.clone(), ack)
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
         commit
             .versions
             .first()

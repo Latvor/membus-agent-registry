@@ -1577,7 +1577,7 @@ dependencies = [
 [[package]]
 name = "membus"
 version = "2.0.0"
-source = "git+https://github.com/nestharus/membus?rev=da188004fc5079cfdf4a456c5725ed99f74c9325#da188004fc5079cfdf4a456c5725ed99f74c9325"
+source = "git+https://github.com/Latvor/membus-oss?rev=5e08c0a697c1f36c87aaca72d15dd9661b5e212a#5e08c0a697c1f36c87aaca72d15dd9661b5e212a"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1595,6 +1595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2 0.6.5",
  "subtle",
  "tantivy",
  "thiserror 2.0.21",

@@ -3104,7 +3104,7 @@ async fn cli_authenticates_via_env_var_and_refuses_argv_token() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn cli_connects_over_session_local_named_pipe() {
+async fn cli_connects_over_local_named_pipe() {
     use std::os::windows::process::CommandExt;
 
     let dir = TempDir::new().expect("tempdir");
@@ -3128,11 +3128,11 @@ async fn cli_connects_over_session_local_named_pipe() {
         broker,
         ServerConfig::default(),
     );
-    let pipe_name = format!(r"\\.\pipe\LOCAL\membus-areg-cli-test-{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\membus-areg-cli-test-{}", std::process::id());
     let handle = server
         .bind_named_pipe(&pipe_name)
         .await
-        .expect("bind session-local named pipe");
+        .expect("bind local named pipe");
 
     let pipe_arg = pipe_name.clone();
     let out = tokio::task::spawn_blocking(move || {
@@ -3141,13 +3141,13 @@ async fn cli_connects_over_session_local_named_pipe() {
             .env_remove("MEMBUS_TOKEN")
             .creation_flags(0x0800_0000)
             .output()
-            .expect("run cli over session-local pipe")
+            .expect("run cli over local pipe")
     })
     .await
     .expect("join cli");
     assert!(
         out.status.success(),
-        "cli failed over session-local pipe: {}",
+        "cli failed over local pipe: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let counts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

@@ -245,16 +245,16 @@ async fn read_roster(
             limit: MAX_PAGE_LIMIT,
             max_bytes: FENCE_SCAN_MAX_BYTES,
         };
-        let page = registry
-            .client()
-            .scan_prefix(
+        let page = registry.retry_busy(|| {
+            registry.client().scan_prefix(
                 registry.namespace(),
                 LEASE_FENCE_KEY_PREFIX,
-                options,
+                options.clone(),
                 Some(snap.snapshot_id()),
             )
-            .await
-            .map_err(RegistryError::from_membus)?;
+        })
+        .await
+        .map_err(RegistryError::from_membus)?;
         for stored in &page.records {
             fenced.insert(lease_fence_resource(&stored.key)?, stored.meta.version);
         }
