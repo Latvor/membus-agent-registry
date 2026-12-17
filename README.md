@@ -170,13 +170,14 @@ result as complete.
 ## Headless eligibility
 
 Registry consumes the managed-ai-node portable policy for the identity fields
-on a registration. The bundled definition and conformance vectors are exact
-copies from the published Node edition:
+on a registration. The bundled definition is an exact copy from the published
+Node edition. The conformance vectors are the same data with the drive-letter
+colon of two path vectors written as the JSON escape `\u003a`:
 
 - `src/types/headless_eligibility_v1.json` has SHA-256
   `7889b31c277322bc15e84197d88d981a2097bc3fbef820248fe91a9fdc4bece6`.
 - `tests/fixtures/headless_eligibility_vectors_v1.json` has SHA-256
-  `1f3653ed463586aba2143f8ed82c3b0201adc8185bb2326d29bbbafc77a095a0`.
+  `edb912768e14eba64a158526a49bdcec6026c3d4768745766c7a82671983a60a`.
 
 Update both copies from a published Node edition and run the conformance tests.
 Node evaluates executable paths, arguments, and working directories at execution.
@@ -193,7 +194,7 @@ cargo test --locked --no-fail-fast
 
 ## Semantic Quality Controls
 
-This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/nestharus/semantic-profiler) via `semantic-profile.json` and `semantic-baseline.json`.
+This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/Latvor/semantic-profiler-oss) via `semantic-profile.json` and `semantic-baseline.json`.
 
 The live semantic-budget job runs independently of the test suite. It checks
 the current checkout with the pinned profiler and uses `semantic-baseline.json`
@@ -203,7 +204,7 @@ fresh, non-shallow clone at the revision under test.
 
 ```powershell
 $profilerRoot = Join-Path $env:TEMP semantic-profiler
-cargo install --git https://github.com/nestharus/semantic-profiler.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root $profilerRoot
+cargo install --git https://github.com/Latvor/semantic-profiler-oss.git --rev 1820e86dcb9f84e9d804141ae2f16c25e8db2e29 --locked --bin semantic-profiler --root $profilerRoot
 & "$profilerRoot/bin/semantic-profiler.exe" check . --require-profile --base semantic-baseline.json --window 100
 ```
 

@@ -1,7 +1,7 @@
 {
   "edition": 1,
   "normalization": [
-    ["C:\\portable\\Claude__Code.EXE", "claude-code"],
+    ["C\u003a\\portable\\Claude__Code.EXE", "claude-code"],
     ["/portable/-Codex   CLI-.sh", "codex-cli"],
     ["/portable/Anti-Gravity/bin/runner", "antigravity"],
     ["/portable/G_E_M_I_N_I/bin/worker", "gemini"],
@@ -16,7 +16,7 @@
     {"id": "optional-identities-absent", "input": {"requested_headless": true}, "capable": true, "legacy_capable": true},
     {"id": "explicit-opt-out", "input": {"requested_headless": false, "tags": {"agent": "codex"}}, "capable": false, "legacy_capable": false},
     {"id": "prohibited-harness-parent", "input": {"requested_headless": true, "canonical_harness": "/portable/Anti-Gravity/bin/runner"}, "capable": false, "legacy_capable": false},
-    {"id": "prohibited-codec-path", "input": {"requested_headless": true, "codec_id": "C:\\portable\\AGY\\runner.cmd"}, "capable": false, "legacy_capable": false},
+    {"id": "prohibited-codec-path", "input": {"requested_headless": true, "codec_id": "C\u003a\\portable\\AGY\\runner.cmd"}, "capable": false, "legacy_capable": false},
     {"id": "mixed-tags", "input": {"requested_headless": true, "canonical_harness": "codex", "tags": {"Model": "codex", "PrOvIdEr": ["safe", "G_E_M_I_N_I"], "owner": true}}, "capable": false, "legacy_capable": false},
     {"id": "legacy-compact-array", "input": {"requested_headless": true, "tags": {"PrOvIdEr": ["GEM", "INI"]}}, "capable": false, "legacy_capable": false},
     {"id": "unrecognized-tag", "input": {"requested_headless": true, "tags": {"custom": {"name": "agy"}}}, "capable": false, "legacy_capable": true},
