@@ -1,0 +1,29 @@
+{
+  "edition": 1,
+  "normalization": [
+    ["C\u003a\\portable\\Claude__Code.EXE", "claude-code"],
+    ["/portable/-Codex   CLI-.sh", "codex-cli"],
+    ["/portable/Anti-Gravity/bin/runner", "antigravity"],
+    ["/portable/G_E_M_I_N_I/bin/worker", "gemini"],
+    ["/portable/AGY/bin/worker", "agy"],
+    ["pedagogy-helper", "pedagogy-helper"],
+    ["", ""]
+  ],
+  "decisions": [
+    {"id": "explicit-opt-in", "input": {"requested_headless": true, "canonical_harness": "codex"}, "capable": true, "legacy_capable": true},
+    {"id": "missing-opt-in", "input": {"canonical_harness": "codex"}, "capable": false, "legacy_capable": false},
+    {"id": "all-fields-absent", "input": {}, "capable": false, "legacy_capable": false},
+    {"id": "optional-identities-absent", "input": {"requested_headless": true}, "capable": true, "legacy_capable": true},
+    {"id": "explicit-opt-out", "input": {"requested_headless": false, "tags": {"agent": "codex"}}, "capable": false, "legacy_capable": false},
+    {"id": "prohibited-harness-parent", "input": {"requested_headless": true, "canonical_harness": "/portable/Anti-Gravity/bin/runner"}, "capable": false, "legacy_capable": false},
+    {"id": "prohibited-codec-path", "input": {"requested_headless": true, "codec_id": "C\u003a\\portable\\AGY\\runner.cmd"}, "capable": false, "legacy_capable": false},
+    {"id": "mixed-tags", "input": {"requested_headless": true, "canonical_harness": "codex", "tags": {"Model": "codex", "PrOvIdEr": ["safe", "G_E_M_I_N_I"], "owner": true}}, "capable": false, "legacy_capable": false},
+    {"id": "legacy-compact-array", "input": {"requested_headless": true, "tags": {"PrOvIdEr": ["GEM", "INI"]}}, "capable": false, "legacy_capable": false},
+    {"id": "unrecognized-tag", "input": {"requested_headless": true, "tags": {"custom": {"name": "agy"}}}, "capable": false, "legacy_capable": true},
+    {"id": "nested-tag-key", "input": {"requested_headless": true, "tags": {"custom": {"AgY": true}}}, "capable": false, "legacy_capable": true},
+    {"id": "portable-executable", "input": {"requested_headless": true, "executable_path": "/portable/gemini/bin/runner"}, "capable": false},
+    {"id": "portable-option-path", "input": {"requested_headless": true, "args": ["RUN=BIN=/portable/agy/bin/runner"]}, "capable": false},
+    {"id": "portable-working-dir", "input": {"requested_headless": true, "working_dir": "/portable/Anti_Gravity/project"}, "capable": false},
+    {"id": "benign-near-match", "input": {"requested_headless": true, "tags": {"agent": "pedagogy-helper", "owner": null}}, "capable": true, "legacy_capable": true}
+  ]
+}

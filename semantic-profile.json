@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "domain_vocabulary": [
+    "agent_registry",
+    "process_watcher",
+    "kernel_down",
+    "lease_fencing",
+    "locality",
+    "zone_of_influence",
+    "snapshot",
+    "subscription",
+    "secondary_index",
+    "membus"
+  ],
+  "cohesive_data_globs": [],
+  "flat_dispatcher_globs": [],
+  "test_globs": [
+    "tests/**"
+  ],
+  "ignore_globs": [],
+  "layers": [
+    {
+      "name": "cli",
+      "globs": ["src/cli.rs", "src/cli/**", "src/bin/**"]
+    },
+    {
+      "name": "facade",
+      "globs": ["src/lib.rs"]
+    },
+    {
+      "name": "watcher",
+      "globs": ["src/watcher.rs"]
+    },
+    {
+      "name": "locality",
+      "globs": ["src/locality.rs", "src/locality/**"]
+    },
+    {
+      "name": "roster",
+      "globs": ["src/roster.rs", "src/roster/**"]
+    },
+    {
+      "name": "registry",
+      "globs": ["src/registry.rs", "src/registry/**"]
+    },
+    {
+      "name": "platform",
+      "globs": ["src/platform.rs", "src/platform/**"]
+    },
+    {
+      "name": "types",
+      "globs": ["src/types.rs", "src/types/**"]
+    }
+  ],
+  "allowed_edges": [
+    { "from": "cli", "to": "facade" },
+    { "from": "cli", "to": "watcher" },
+    { "from": "cli", "to": "roster" },
+    { "from": "cli", "to": "locality" },
+    { "from": "cli", "to": "registry" },
+    { "from": "cli", "to": "platform" },
+    { "from": "cli", "to": "types" },
+    { "from": "facade", "to": "watcher" },
+    { "from": "facade", "to": "roster" },
+    { "from": "facade", "to": "locality" },
+    { "from": "locality", "to": "registry" },
+    { "from": "locality", "to": "types" },
+    { "from": "roster", "to": "registry" },
+    { "from": "roster", "to": "types" },
+    { "from": "facade", "to": "registry" },
+    { "from": "facade", "to": "platform" },
+    { "from": "facade", "to": "types" },
+    { "from": "watcher", "to": "registry" },
+    { "from": "watcher", "to": "platform" },
+    { "from": "watcher", "to": "types" },
+    { "from": "registry", "to": "platform" },
+    { "from": "registry", "to": "types" },
+    { "from": "platform", "to": "types" }
+  ],
+  "forbidden_bypasses": [
+    { "from": "types", "to": "cli" },
+    { "from": "types", "to": "facade" },
+    { "from": "types", "to": "watcher" },
+    { "from": "types", "to": "registry" },
+    { "from": "types", "to": "platform" },
+    { "from": "types", "to": "roster" },
+    { "from": "types", "to": "locality" },
+    { "from": "platform", "to": "cli" },
+    { "from": "platform", "to": "facade" },
+    { "from": "platform", "to": "watcher" },
+    { "from": "platform", "to": "registry" },
+    { "from": "platform", "to": "roster" },
+    { "from": "platform", "to": "locality" },
+    { "from": "registry", "to": "locality" },
+    { "from": "roster", "to": "locality" },
+    { "from": "watcher", "to": "locality" },
+    { "from": "locality", "to": "cli" },
+    { "from": "locality", "to": "facade" },
+    { "from": "locality", "to": "watcher" },
+    { "from": "locality", "to": "roster" },
+    { "from": "registry", "to": "cli" },
+    { "from": "registry", "to": "facade" },
+    { "from": "registry", "to": "watcher" },
+    { "from": "registry", "to": "roster" },
+    { "from": "roster", "to": "cli" },
+    { "from": "roster", "to": "facade" },
+    { "from": "roster", "to": "watcher" },
+    { "from": "watcher", "to": "cli" },
+    { "from": "watcher", "to": "facade" },
+    { "from": "watcher", "to": "roster" },
+    { "from": "facade", "to": "cli" }
+  ],
+  "budgets": {
+    "max_hotspot_score": 180.0,
+    "max_prod_fn_loc": 215,
+    "max_blanket_suppressions": 0,
+    "max_scc_count": 0,
+    "max_bypass_count": 1,
+    "max_smeared_write_count": 0,
+    "max_phantom_coupling_count": 1
+  }
+}

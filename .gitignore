@@ -1,0 +1,11 @@
+/target/
+/var/
+/state/
+/captures/
+/bench-output/
+*.jsonl
+*.log
+
+__pycache__/
+*.pyc
+/bin/

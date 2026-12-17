@@ -1,0 +1,13 @@
+{
+  "format": "agent-node/headless-eligibility",
+  "edition": 1,
+  "policy_version": 1,
+  "compact_substrings": ["antigravity", "gemini"],
+  "whole_tokens": ["agy"],
+  "executable_suffixes": [".exe", ".cmd", ".bat", ".ps1", ".sh"],
+  "legacy_tag_keys": [
+    "harness", "canonical_harness", "backend", "provider", "runtime",
+    "agent_family", "cli", "model", "agent", "wrapper", "command"
+  ],
+  "identity_tag_keys": ["codec", "codec_id", "executable"]
+}

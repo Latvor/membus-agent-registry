@@ -1,0 +1,39 @@
+[package]
+name = "membus-agent-registry"
+version = "0.4.0"
+edition = "2021"
+description = "Thin typed agent lifecycle registry and OS kernel process watcher over membus v2"
+
+[dependencies]
+membus = { git = "https://github.com/Latvor/membus-public", rev = "608babdd8f042c66b2a35c817142e2e82cb78bd0" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+panic = "unwind"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
