@@ -512,6 +512,126 @@ async fn concurrent_eviction_sweeps_down_each_stale_agent_once() {
     assert_eq!((health.down, health.stale), (count, 0));
 }
 
+/// TTL of a heartbeating agent's lease; it is renewed well inside this window.
+const HEARTBEAT_TTL_MS: u64 = 3_000;
+const HEARTBEAT_EVERY: Duration = Duration::from_millis(100);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_roster_sweeps_evict_exactly_the_lapsed_set() {
+    let server = start_server().await;
+    let registry = AgentRegistryV2::new(server.client.clone(), "roster-mixed");
+    let lapsed_count = 20;
+    let heartbeating_count = 10;
+    let quiet_count = 10;
+    let mut lapsed = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut heartbeaters = Vec::new();
+    let mut quiet_grants = Vec::new();
+    for index in 0..lapsed_count + heartbeating_count + quiet_count {
+        let id = agent_id(index);
+        let ttl = if index < lapsed_count {
+            CRASH_TTL_MS
+        } else if index < lapsed_count + heartbeating_count {
+            HEARTBEAT_TTL_MS
+        } else {
+            SESSION_TTL_MS
+        };
+        let session = registry
+            .acquire_lease(&format!("session/{id}"), &id, ttl)
+            .await
+            .unwrap();
+        registry
+            .register_host_fenced(RegisterRequest::new(&id, process(index)), &session)
+            .await
+            .unwrap();
+        if index < lapsed_count {
+            lapsed.insert(id);
+        } else {
+            live.insert(id);
+            if index < lapsed_count + heartbeating_count {
+                heartbeaters.push(session);
+            } else {
+                quiet_grants.push(session);
+            }
+        }
+    }
+
+    // Live agents keep renewing while the lapsed ones expire and while the sweeps run.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renewals: Vec<_> = heartbeaters
+        .into_iter()
+        .map(|mut grant| {
+            let registry = registry.clone();
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Acquire) {
+                    grant = registry
+                        .renew_lease(&grant, HEARTBEAT_TTL_MS)
+                        .await
+                        .expect("a live agent keeps renewing its session");
+                    tokio::time::sleep(HEARTBEAT_EVERY).await;
+                }
+                grant
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(CRASH_TTL_MS * 3)).await;
+    assert_eq!(
+        registry.roster_health(policy()).await.unwrap().stale_agents,
+        lapsed.iter().cloned().collect::<Vec<_>>(),
+        "only the lapsed agents are stale before the sweeps"
+    );
+
+    let sweeps: Vec<_> = (0..6)
+        .map(|_| {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.evict_stale(policy()).await.unwrap() })
+        })
+        .collect();
+    let mut evicted = BTreeSet::new();
+    let mut skipped = BTreeSet::new();
+    for sweep in sweeps {
+        let outcome = sweep.await.unwrap();
+        for id in outcome.evicted {
+            assert!(evicted.insert(id.clone()), "{id} was evicted twice");
+        }
+        skipped.extend(outcome.skipped_changed);
+    }
+    stop.store(true, Ordering::Release);
+    let mut final_grants = Vec::new();
+    for renewal in renewals {
+        final_grants.push(renewal.await.unwrap());
+    }
+
+    assert_eq!(evicted, lapsed, "exactly the lapsed set is evicted");
+    assert!(
+        skipped.is_disjoint(&live),
+        "no live agent is even a skip candidate"
+    );
+    assert!(evicted.is_disjoint(&live), "no live agent is evicted");
+    for id in &lapsed {
+        let record = registry.get(id).await.unwrap().unwrap().record;
+        assert_eq!(record.state, AgentState::Down, "{id}");
+        assert_eq!(record.down_basis, Some(DownBasis::LeaseLapsed), "{id}");
+    }
+    for id in &live {
+        let record = registry.get(id).await.unwrap().unwrap().record;
+        assert_eq!(record.state, AgentState::Up, "{id}");
+        assert_eq!(record.down_basis, None, "{id}");
+    }
+    let health = registry.roster_health(policy()).await.unwrap();
+    assert_eq!(health.down, lapsed.len());
+    assert_eq!(health.stale, 0);
+    assert_eq!(health.active + health.idle, live.len());
+
+    // A later sweep has nothing left to evict and still touches no live agent.
+    let later = registry.evict_stale(policy()).await.unwrap();
+    assert!(later.evicted.is_empty());
+    for grant in final_grants.iter().chain(quiet_grants.iter()) {
+        registry.release_lease(grant).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn re_registered_agent_is_not_stale_and_skips_eviction() {
     let server = start_server().await;
