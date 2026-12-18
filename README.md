@@ -170,8 +170,9 @@ result as complete.
 ## Headless eligibility
 
 Registry consumes the Node portable policy for the identity fields
-on a registration. The bundled definition is an exact copy from the published
-Node edition. The conformance vectors are the same data with the drive-letter
+on a registration. This release includes the definition issued by Node
+under the format identifier `agent-node/headless-eligibility` (edition 1).
+Registry reads this bundled copy without a separate Node installation. The conformance vectors are the same data with the drive-letter
 colon of two path vectors written as the JSON escape `\u003a`:
 
 - `src/types/headless_eligibility_v1.json` has SHA-256
@@ -179,7 +180,7 @@ colon of two path vectors written as the JSON escape `\u003a`:
 - `tests/fixtures/headless_eligibility_vectors_v1.json` has SHA-256
   `edb912768e14eba64a158526a49bdcec6026c3d4768745766c7a82671983a60a`.
 
-Update both copies from a published Node edition and run the conformance tests.
+Update the definition and vectors together and run the conformance tests.
 Node evaluates executable paths, arguments, and working directories at execution.
 Registry checks the composed record and its active contributions before writing
 the lifecycle record.
